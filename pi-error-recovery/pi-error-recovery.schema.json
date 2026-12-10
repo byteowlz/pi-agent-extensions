@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pi Error Recovery Configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "enabled": { "type": "boolean", "default": true },
+    "maxRetries": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3 },
+    "retryMessage": { "type": "string", "minLength": 1, "maxLength": 500, "default": "continue" },
+    "debug": { "type": "boolean", "default": false, "description": "Compatibility setting; status/debug commands expose bounded recovery state." },
+    "timedRecovery": { "type": "boolean", "default": true },
+    "maxWaitMs": { "type": "number", "minimum": 10000, "maximum": 86400000, "default": 86400000 },
+    "handlers": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "thinkingLevel": { "type": "boolean", "default": true },
+        "imageInput": { "type": "boolean", "default": true },
+        "genericParameter": { "type": "boolean", "default": true, "description": "Compatibility setting, not an arbitrary parameter mutation grant." }
+      }
+    },
+    "advisor": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "provider": { "type": "string", "minLength": 1, "default": "eavs-d3" },
+        "model": { "type": "string", "minLength": 1, "default": "vllm-sr/d3-lite" },
+        "minProbability": { "type": "number", "minimum": 0.9, "maximum": 1, "default": 0.9 },
+        "timeoutMs": { "type": "number", "minimum": 100, "maximum": 10000, "default": 1500 }
+      }
+    }
+  }
+}

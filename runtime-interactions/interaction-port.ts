@@ -19,6 +19,7 @@ import type { RuntimeFamily } from "./protocol/runtime-interactions/v1/RuntimeFa
 import type { RuntimeId } from "./protocol/runtime-interactions/v1/RuntimeId.js";
 import type { RuntimeOperation } from "./protocol/runtime-interactions/v1/RuntimeOperation.js";
 import type { RuntimePermissionDecision } from "./protocol/runtime-interactions/v1/RuntimePermissionDecision.js";
+import type { RuntimePermissionPolicy } from "./protocol/runtime-interactions/v1/RuntimePermissionPolicy.js";
 import type { RuntimePermissionPresentation } from "./protocol/runtime-interactions/v1/RuntimePermissionPresentation.js";
 import type { RuntimePermissionReceipt } from "./protocol/runtime-interactions/v1/RuntimePermissionReceipt.js";
 import type { RuntimePermissionSnapshot } from "./protocol/runtime-interactions/v1/RuntimePermissionSnapshot.js";
@@ -33,6 +34,8 @@ export type InteractionFamily = RuntimeFamily;
 export type DispatchOperation = Omit<Extract<RuntimeOperation, { op: "command_dispatch" }>, "op">;
 /** `queue_apply` payload without its op tag. */
 export type QueueApplyOperation = Omit<Extract<RuntimeOperation, { op: "queue_apply" }>, "op">;
+/** `policy_apply` payload without its op tag. */
+export type PolicyApplyOperation = Omit<Extract<RuntimeOperation, { op: "policy_apply" }>, "op">;
 /** `permission_decide` payload without its op tag. Issued handle/revision are comparisons. */
 export type PermissionDecideOperation = Omit<Extract<RuntimeOperation, { op: "permission_decide" }>, "op">;
 
@@ -84,6 +87,19 @@ export interface PermissionRegistryPort {
 	): RuntimeCommandReceipt | RuntimePermissionReceipt | null | Promise<RuntimeCommandReceipt | RuntimePermissionReceipt | null>;
 }
 
+/**
+ * Subagent policy owner (pi-session-tools): read the effective settings and apply a
+ * revisioned write. The owner rejects stale cursors and asks the human before any
+ * widening; this port only carries the request and the resulting policy.
+ */
+export interface PolicyEnginePort {
+	/** Whether an owner answers now; absent means always. */
+	available?(): boolean;
+	read(): RuntimePermissionPolicy | Promise<RuntimePermissionPolicy>;
+	apply(operation: PolicyApplyOperation): PolicyApplyResult | Promise<PolicyApplyResult>;
+}
+export type PolicyApplyResult = { kind: "ok"; policy: RuntimePermissionPolicy } | { kind: "rejected"; code: RuntimeRejectCode };
+
 /** Canonical event source. Consumers must still gate delivery by their own admission. */
 export interface InteractionEventPort {
 	subscribe(listener: (event: RuntimeEvent) => void): () => void;
@@ -103,6 +119,8 @@ export interface InteractionPorts {
 	permissionRegistry?: PermissionRegistryPort;
 	errors?: ErrorSourcePort;
 	events?: InteractionEventPort;
+	/** Subagent policy owner; absent means `permission_config` is unavailable. */
+	policy?: PolicyEnginePort;
 }
 
 /**

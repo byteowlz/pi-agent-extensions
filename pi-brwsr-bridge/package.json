@@ -1,0 +1,12 @@
+{
+  "name": "@byteowlz/pi-brwsr-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Open the current Pi session in a configured browser through the brwsr-bridge CLI",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

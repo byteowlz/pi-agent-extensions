@@ -76,7 +76,7 @@ test("invalid capability omissions are disclosed on successful manual refresh", 
 		assert.ok(provider);
 		await run("", ctx);
 		assert.equal(provider.getModels().length, 1, "missing pricing must not bypass capability validation");
-		assert.match(notices.at(-1)?.message ?? "", /1 models; omitted 1.*pricing/);
+		assert.match(notices.at(-1)?.message ?? "", /1 chat models, 0 classifiers; omitted 1.*pricing/);
 		assert.equal(notices.at(-1)?.level, "warning");
 	} finally {
 		await shutdown?.();

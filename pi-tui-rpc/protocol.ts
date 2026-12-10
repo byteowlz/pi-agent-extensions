@@ -148,8 +148,9 @@ export function safeParseLine(line: string): ParseResult {
 	}
 	try {
 		return { ok: true, value: JSON.parse(trimmed) };
-	} catch (error) {
-		return { ok: false, error: `invalid JSON: ${error instanceof Error ? error.message : String(error)}`, empty: false };
+	} catch {
+		// Parser messages may quote input, including a private credential reply.
+		return { ok: false, error: "invalid JSON", empty: false };
 	}
 }
 
@@ -295,7 +296,7 @@ export function validateCommand(value: unknown): CommandResult {
 			return { ok: true, command: { id, type: "lease", action: record.action } };
 		}
 		default:
-			return { ok: false, error: `unknown command type: ${type}` };
+			return { ok: false, error: "unknown command type" };
 	}
 }
 

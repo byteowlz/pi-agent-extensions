@@ -24,6 +24,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -34,6 +35,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { Type } from "typebox";
 
 import { type ParkedContent, type ParkedItem, formatParkedContent, formatParkedList } from "./src/later.js";
+import { acknowledgeShare, bindMailbox, mailboxContains, pendingShares } from "./src/mailbox.js";
 import { checkedContent, checkedItems, laterOutputSchema, listOutput, readOutput } from "./src/output.js";
 import { SlotEndpoint, recoverSocket, removeDeadSocket, socketLive } from "./src/slot.js";
 
@@ -43,8 +45,10 @@ const ROOT = path.join(os.homedir(), ".pi", "agent", "xlatch-pi");
 const SLOT_DIR = path.join(ROOT, "slots");
 const INCOMING = path.join(os.homedir(), "xlatch", "incoming");
 const MANIFEST_DIR = path.join(ROOT, "manifests");
-const ADAPTER = path.join(ROOT, "adapter.py");
+const LEGACY_ADAPTER = path.join(ROOT, "adapter.py");
 const BUNDLED_ADAPTER = fileURLToPath(new URL("./adapter.py", import.meta.url));
+const ADAPTER_DIGEST = createHash("sha256").update(fs.readFileSync(BUNDLED_ADAPTER)).digest("hex");
+const ADAPTER = path.join(ROOT, "adapters", `${ADAPTER_DIGEST}.py`);
 const CLAIMS = path.join(ROOT, "claims.json");
 const ICON = fileURLToPath(new URL("./assets/pi-coding-agent.svg", import.meta.url));
 const ICON_DARK = fileURLToPath(new URL("./assets/pi-coding-agent-dark.svg", import.meta.url));
@@ -64,6 +68,8 @@ interface ParkedDelivery {
 
 /** What the adapter forwards over the socket. */
 interface SharePayload {
+	mailbox_id?: string;
+	mailbox_session?: string;
 	kind?: string;
 	mime_type?: string | null;
 	text?: string;
@@ -122,14 +128,11 @@ function manifestPath(slot: string): string {
 	return path.join(MANIFEST_DIR, `${slot}.json`);
 }
 
-function adapterSha256(): string {
-	const { createHash } = require("node:crypto");
-	return createHash("sha256").update(fs.readFileSync(ADAPTER)).digest("hex");
-}
-
 function installAdapter(): void {
 	const bundled = fs.readFileSync(BUNDLED_ADAPTER);
-	fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
+	fs.mkdirSync(path.dirname(ADAPTER), { recursive: true, mode: 0o700 });
+	// Preserve bytes pinned by existing approvals while a new revision is reviewed.
+	if (!fs.existsSync(LEGACY_ADAPTER)) fs.writeFileSync(LEGACY_ADAPTER, bundled, { flag: "wx", mode: 0o700 });
 	try {
 		if (fs.readFileSync(ADAPTER).equals(bundled)) {
 			fs.chmodSync(ADAPTER, 0o700);
@@ -186,7 +189,7 @@ function buildManifest(slot: string) {
 			program: ADAPTER,
 			// Destination is fixed here, never supplied by the phone.
 			args: ["--socket", slotSocket(slot), "--dir", INCOMING],
-			sha256: adapterSha256(),
+			sha256: ADAPTER_DIGEST,
 		},
 		timeout_seconds: 60,
 	};
@@ -238,7 +241,7 @@ function lastClaimedSlot(ctx: ExtensionContext): string | undefined {
 /** Registrations pinning an adapter digest that no longer matches disk. */
 async function staleRegistrations(): Promise<string[]> {
 	try {
-		const live = adapterSha256();
+		const live = ADAPTER_DIGEST;
 		const { stdout } = await execFileAsync("xlatch", ["list", "--json"], { maxBuffer: 4 * 1024 * 1024 });
 		return JSON.parse(stdout)
 			.filter((c: CapabilityRecord) => {
@@ -294,7 +297,11 @@ function createShareServer(handle: (payload: SharePayload) => unknown): net.Serv
 			} catch {
 				return reply({ ok: false, error: "malformed payload" });
 			}
-			reply(handle(payload));
+			try {
+				reply(handle(payload));
+			} catch (error) {
+				reply({ ok: false, error: `Could not accept share: ${errorMessage(error)}` });
+			}
 		});
 		conn.on("error", () => conn.destroy());
 		setTimeout(() => conn.destroy(), 20_000).unref?.();
@@ -314,6 +321,7 @@ export default function xlatchSession(pi: ExtensionAPI) {
 	let generation = 0;
 	let connecting = false;
 	let healthTimer: ReturnType<typeof setInterval> | undefined;
+	const mailboxReceipts = new Set<string>();
 
 	const setStatus = () => {
 		ctxRef?.ui.setStatus(
@@ -331,10 +339,11 @@ export default function xlatchSession(pi: ExtensionAPI) {
 			const reachable = await current.healthy(listener);
 			if (current !== endpoint) return;
 			if (healthy && !reachable)
-				ctxRef?.ui.notify("xlatch connection lost. Shares cannot reach this session; use /xlatch status.", "warning");
+				ctxRef?.ui.notify("xlatch connection lost. Shares will wait in its mailbox; use /xlatch status.", "warning");
 			if (!healthy && reachable) ctxRef?.ui.notify("xlatch connection restored.", "info");
 			healthy = reachable;
 			setStatus();
+			if (reachable && boundSlot) flushMailbox(boundSlot);
 		} catch (error) {
 			if (current === endpoint) {
 				healthy = false;
@@ -382,6 +391,7 @@ export default function xlatchSession(pi: ExtensionAPI) {
 		if (!compacting) return;
 		compacting = false;
 		void flushParked(parkedDeliveries);
+		if (boundSlot) flushMailbox(boundSlot);
 	};
 
 	/** Normalize a phone payload into a delivery body, or a reject reason. */
@@ -428,6 +438,7 @@ export default function xlatchSession(pi: ExtensionAPI) {
 		const { label, body } = parsed;
 		const idle = ctxRef?.isIdle() !== false;
 
+		if (compacting && payload.mailbox_id) return { ok: true, delivery: "parked", text: "Saved until Pi finishes compaction." };
 		if (compacting) {
 			return parkAck(body, label, "pi is compacting its context");
 		}
@@ -442,6 +453,7 @@ export default function xlatchSession(pi: ExtensionAPI) {
 				// ahead of the refusal). The refusal itself proves compaction is
 				// running, so set the flag: the end event will flush the queue.
 				compacting = true;
+				if (payload.mailbox_id) return { ok: true, delivery: "parked", text: "Saved until Pi finishes compaction." };
 				return parkAck(body, label, "pi began compacting its context");
 			}
 			return { ok: false, error: `pi refused the message: ${errorMessage(err)}` };
@@ -457,6 +469,42 @@ export default function xlatchSession(pi: ExtensionAPI) {
 				? `Delivered ${label} to pi (${boundSlot}); the session is responding now.`
 				: `Queued ${label} for pi (${boundSlot}); the session is busy and will pick it up next.`,
 		};
+	}
+
+	function acceptMailbox(payload: SharePayload, slot: string) {
+		const sessionId = ctxRef?.sessionManager.getSessionId();
+		const id = payload.mailbox_id;
+		if (payload.mailbox_session && payload.mailbox_session !== sessionId) {
+			return { ok: true, delivery: "parked", text: "Saved for the original Pi session to resume." };
+		}
+		if (id && (mailboxReceipts.has(id) || !mailboxContains(slotSocket(slot), id))) {
+			if (sessionId) acknowledgeShare(slotSocket(slot), id, sessionId);
+			return { ok: true, delivery: "immediate", text: "Already accepted by this Pi session." };
+		}
+		const result = deliver(payload);
+		if (result.ok && result.delivery !== "parked" && id && sessionId) {
+			mailboxReceipts.add(id);
+			try {
+				pi.appendEntry("xlatch-mailbox-receipt", { id, sessionId });
+				acknowledgeShare(slotSocket(slot), id, sessionId);
+			} catch (error) {
+				ctxRef?.ui.notify(`xlatch mailbox receipt: ${errorMessage(error)}`, "error");
+			}
+		}
+		return result;
+	}
+
+	function flushMailbox(slot: string): void {
+		const sessionId = ctxRef?.sessionManager.getSessionId();
+		if (!sessionId || compacting) return;
+		try {
+			for (const share of pendingShares(slotSocket(slot), sessionId)) {
+				const result = acceptMailbox(share.payload as SharePayload, slot);
+				if (!result.ok || result.delivery === "parked") break;
+			}
+		} catch (error) {
+			ctxRef?.ui.notify(`xlatch mailbox: ${errorMessage(error)}`, "error");
+		}
 	}
 
 	async function claim(slot: string, ctx: ExtensionContext): Promise<string> {
@@ -479,7 +527,10 @@ export default function xlatchSession(pi: ExtensionAPI) {
 			if (generation !== epoch || endpoint !== owned || !owned.ownsAlias()) {
 				return { ok: false, error: "Session connection changed; retry the share." };
 			}
-			return { ...deliver(payload), session: ctx.sessionManager.getSessionName() ?? ctx.sessionManager.getSessionId() };
+			return {
+				...acceptMailbox(payload, slot),
+				session: ctx.sessionManager.getSessionName() ?? ctx.sessionManager.getSessionId(),
+			};
 		});
 
 		try {
@@ -528,6 +579,7 @@ export default function xlatchSession(pi: ExtensionAPI) {
 			sessionName: ctx.sessionManager.getSessionName(),
 		};
 		writeClaims(claims);
+		bindMailbox(sock, sessionId);
 		pi.appendEntry(STATE_ENTRY, { slot, sessionId });
 		setStatus();
 
@@ -587,6 +639,12 @@ export default function xlatchSession(pi: ExtensionAPI) {
 		if (activeSessionId !== undefined && activeSessionId !== sessionId) release();
 		activeSessionId = sessionId;
 		ctxRef = ctx;
+		mailboxReceipts.clear();
+		for (const entry of ctx.sessionManager.getEntries()) {
+			if (entry.type !== "custom" || entry.customType !== "xlatch-mailbox-receipt") continue;
+			const data = entry.data as { id?: string; sessionId?: string };
+			if (data?.sessionId === sessionId && typeof data.id === "string") mailboxReceipts.add(data.id);
+		}
 		setStatus();
 		// /reload and resume both re-enter here after release(); restore the link
 		// so the phone target does not silently disappear.
@@ -597,6 +655,7 @@ export default function xlatchSession(pi: ExtensionAPI) {
 			if (boundSlot || !mayRestore || epoch !== generation) return;
 			const prior = lastClaimedSlot(ctx);
 			if (!prior) return;
+			flushMailbox(prior);
 			// On /reload this handler can run while the previous instance still
 			// holds the socket, so poll briefly instead of bailing on first look.
 			for (let attempt = 0; attempt < 8; attempt++) {

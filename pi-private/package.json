@@ -1,8 +1,14 @@
 {
   "name": "pi-private",
-  "version": "0.2.0",
+  "version": "0.4.1",
   "type": "module",
   "private": true,
-  "pi": { "extensions": ["./index.ts"] },
-  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" }
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
 }

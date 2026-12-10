@@ -1,14 +1,21 @@
 {
 	"name": "@byteowlz/runtime-interactions",
-	"version": "0.1.0",
+	"version": "0.8.0",
 	"private": true,
 	"description": "Host-neutral consumer contract for placement-neutral Pi runtime interactions (DTOs, wire validation, ports/runtime, terminal views, coverage).",
 	"type": "module",
 	"exports": {
-		".": "./mod.ts"
+		".": "./mod.ts",
+		"./private-ui": "./private-ui.ts",
+		"./protected-prompts": "./protected-prompts.ts",
+		"./access-management": "./access-management.ts"
 	},
 	"files": [
 		"mod.ts",
+		"private-ui.ts",
+		"private-ui-flow.ts",
+		"protected-prompts.ts",
+		"access-management.ts",
 		"wire.ts",
 		"interaction-port.ts",
 		"interaction-runtime.ts",

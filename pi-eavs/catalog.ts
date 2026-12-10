@@ -1,4 +1,5 @@
-import type { Model } from "@earendil-works/pi-ai";
+import type { ClassifierModel, Model } from "@earendil-works/pi-ai";
+import { type ClientContract, clientContract } from "./client-contract.js";
 
 export type NativeApi = "openai-completions" | "openai-responses" | "anthropic-messages";
 export const unavailable = () => new Error("EAVS metadata unavailable or invalid; no inference attempted.");
@@ -101,7 +102,11 @@ function modelCompat(api: NativeApi, provider: unknown, model: unknown) {
 	return {};
 }
 
-export type EavsModel = Model<NativeApi> & { eavsPricing?: "unknown"; eavsReasoningEfforts?: string[] };
+export type EavsModel = Model<NativeApi> & {
+	eavsPricing?: "unknown";
+	eavsReasoningEfforts?: string[];
+	eavsClientContract?: ClientContract;
+};
 
 const EFFORT_LEVELS = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -129,9 +134,50 @@ function thinkingLevelMap(efforts: string[]): NonNullable<Model<NativeApi>["thin
 }
 const UNKNOWN_PRICE_SUFFIX = " [price unknown]";
 
+export type EavsClassifier = ClassifierModel<"typesafe-system-one">;
+
 export interface Projection {
 	models: EavsModel[];
+	classifiers: EavsClassifier[];
 	skipped: number;
+}
+
+function projectClassifiers(origin: string, value: unknown, remaining: number): EavsClassifier[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value) || value.length > remaining) throw unavailable();
+	const classifiers: EavsClassifier[] = [];
+	const seen = new Set<string>();
+	for (const entry of value) {
+		if (!object(entry) || entry.type !== "classifier") throw unavailable();
+		// New classifier protocols are not inferred from a route or model name.
+		if (entry.api !== "typesafe-system-one") continue;
+		if (
+			!identifier(entry.provider) ||
+			["v1", "v1alpha", "v1beta", "v2"].includes(entry.provider) ||
+			entry.request_path !== `/${entry.provider}/v1/systemone` ||
+			!text(entry.id) ||
+			!text(entry.name) ||
+			!Array.isArray(entry.input) ||
+			entry.input.length !== 1 ||
+			entry.input[0] !== "text"
+		)
+			throw unavailable();
+		const id = `${entry.provider}/${entry.id}`;
+		if (seen.has(id)) throw unavailable();
+		seen.add(id);
+		classifiers.push({
+			type: "classifier",
+			api: "typesafe-system-one",
+			id,
+			name: `${entry.provider}: ${entry.name}${UNKNOWN_PRICE_SUFFIX}`,
+			baseUrl: `${origin}/${entry.provider}/v1`,
+			provider: "eavs",
+			input: ["text"],
+			contextWindow: 0, // Unknown, not a chat model's input limit.
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+	}
+	return classifiers;
 }
 
 function priceLabel(model: EavsModel): string {
@@ -183,6 +229,7 @@ export function projectCatalog(origin: string, catalog: unknown, allowHttpOrigin
 		if (!object(p) || !identifier(p.id) || seen.has(p.id) || !Array.isArray(p.models)) throw unavailable();
 		seen.add(p.id);
 		const route = providerRoute(p);
+		const contract = clientContract(p.client_contract, route[0]);
 		const ids = new Set<string>();
 		for (const m of p.models) {
 			if (++count > 4096 || !object(m) || !text(m.id) || !text(m.name) || ids.has(m.id)) throw unavailable();
@@ -195,6 +242,7 @@ export function projectCatalog(origin: string, catalog: unknown, allowHttpOrigin
 			}
 			models.push({
 				...projected,
+				...(contract ? { eavsClientContract: clientContract(contract, modelRoute[0]) } : {}),
 				id: `${p.id}/${m.id}`,
 				name: `${p.id}: ${m.name}${priceLabel(projected)}`,
 				provider: "eavs",
@@ -203,8 +251,9 @@ export function projectCatalog(origin: string, catalog: unknown, allowHttpOrigin
 			});
 		}
 	}
-	if (!models.length && skipped) throw unavailable();
-	return { models, skipped };
+	const classifiers = projectClassifiers(origin, catalog.classifiers, 4096 - count);
+	if (!models.length && !classifiers.length && skipped) throw unavailable();
+	return { models, classifiers, skipped };
 }
 
 function modelCost(price: unknown): EavsModel["cost"] | undefined {
@@ -295,10 +344,12 @@ export function restoreCatalog(
 				operation: "chat",
 				base_path: `/${provider}/v1`,
 				request_path: `/${provider}/v1${suffix}`,
+				client_contract: clientContract(m.eavsClientContract, m.api),
 				models: [],
 			};
 			providers.set(provider, p);
 		}
+		if (p.client_contract !== clientContract(m.eavsClientContract, m.api)) throw unavailable();
 		const { unknownPrice, name } = restorePriceLabel(m, provider);
 		(p.models as unknown[]).push({
 			id,

@@ -23,17 +23,20 @@ const catalog = {
 		["fhgenie", "openai-completions", "/chat/completions"],
 		["codex", "openai-responses", "/responses"],
 		["claude", "anthropic-messages", "/messages"],
+		["discovered-desktop", "openai-completions", "/chat/completions"],
 	].map(([id, api, suffix]) => ({
 		id,
 		api,
 		operation: "chat",
 		base_path: `/${id}/v1`,
 		request_path: `/${id}/v1${suffix}`,
-		models: [model],
+		metadata_source: id === "discovered-desktop" ? "local_runtime_policy" : "operator_declaration",
+		models: [id === "discovered-desktop" ? { ...model, id: "served/custom-instance" } : model],
 	})),
 };
 
-test("projected native requests pin the gateway provider by path AND X-Provider", async () => {
+test("projected native requests pin providers and dynamically discovered instances; withdrawn selections cannot dispatch", async () => {
+	let discoveryVisible = true;
 	const captured: { path: string; provider: string | null; model: string; session: string | null }[] = [];
 	const mockFetch: typeof fetch = async (input, init) => {
 		const request = new Request(input, init);
@@ -65,7 +68,10 @@ test("projected native requests pin the gateway provider by path AND X-Provider"
 	});
 	runtime.registerNativeProvider(
 		eavsProvider({
-			fetchCatalog: async () => catalog,
+			fetchCatalog: async () => ({
+				...catalog,
+				providers: catalog.providers.filter((p) => discoveryVisible || p.id !== "discovered-desktop"),
+			}),
 			apis: {
 				"openai-completions": wrap(lazyApi(() => import("@earendil-works/pi-ai/api/openai-completions"))),
 				"openai-responses": wrap(lazyApi(() => import("@earendil-works/pi-ai/api/openai-responses"))),
@@ -75,7 +81,7 @@ test("projected native requests pin the gateway provider by path AND X-Provider"
 	);
 	await runtime.refresh({ providers: ["eavs"], allowNetwork: true, force: true });
 	const models = await runtime.getAvailable("eavs");
-	assert.equal(models.length, 3);
+	assert.equal(models.length, 4);
 	for (const m of models)
 		await runtime
 			.streamSimple(
@@ -87,7 +93,7 @@ test("projected native requests pin the gateway provider by path AND X-Provider"
 	// Pi's session id reaches the gateway on every API, for upstream affinity.
 	assert.deepEqual(
 		captured.map(({ session }) => session),
-		["pi-session-1", "pi-session-1", "pi-session-1"]
+		["pi-session-1", "pi-session-1", "pi-session-1", "pi-session-1"]
 	);
 	await runtime
 		.streamSimple(models[0], { messages: [{ role: "user", content: "offline", timestamp: 0 }] }, { maxRetries: 0 })
@@ -99,8 +105,19 @@ test("projected native requests pin the gateway provider by path AND X-Provider"
 			["/fhgenie/v1/chat/completions", "fhgenie", model.id],
 			["/codex/v1/responses", "codex", model.id],
 			["/claude/v1/messages", "claude", model.id],
+			["/discovered-desktop/v1/chat/completions", "discovered-desktop", "served/custom-instance"],
 		]
 	);
+	const selected = models.find((m) => m.id === "discovered-desktop/served/custom-instance");
+	assert.ok(selected);
+	discoveryVisible = false;
+	await runtime.refresh({ providers: ["eavs"], allowNetwork: true, force: true });
+	assert.equal((await runtime.getAvailable("eavs")).length, 3);
+	const refused = await runtime
+		.streamSimple(selected, { messages: [{ role: "user", content: "offline", timestamp: 0 }] }, { maxRetries: 0 })
+		.result();
+	assert.equal(refused.stopReason, "error");
+	assert.equal(captured.length, 4, "withdrawn loaded instances never reach transport and never select another model");
 });
 
 test("hand-written models.json entries aimed at the EAVS origin are named with the remedy", async () => {

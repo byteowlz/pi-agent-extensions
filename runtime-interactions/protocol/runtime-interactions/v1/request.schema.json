@@ -213,7 +213,8 @@
           "required": [
             "changes",
             "expected",
-            "op"
+            "op",
+            "scope"
           ],
           "properties": {
             "changes": {
@@ -230,6 +231,9 @@
               "enum": [
                 "policy_apply"
               ]
+            },
+            "scope": {
+              "$ref": "#/definitions/RuntimePolicyScope"
             }
           },
           "additionalProperties": false
@@ -450,6 +454,85 @@
             }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "Machine-wide spawning switch; ignores the scope.",
+          "type": "object",
+          "required": [
+            "setting",
+            "value"
+          ],
+          "properties": {
+            "setting": {
+              "type": "string",
+              "enum": [
+                "spawning_enabled"
+              ]
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Apply a named loadout's models (and approval mode, when it sets one).",
+          "type": "object",
+          "required": [
+            "setting",
+            "value"
+          ],
+          "properties": {
+            "setting": {
+              "type": "string",
+              "enum": [
+                "use_loadout"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "End a tracked subagent by name. Not a setting, but the same revisioned, controller-fenced write; the result reports what the source did.",
+          "type": "object",
+          "required": [
+            "setting",
+            "value"
+          ],
+          "properties": {
+            "setting": {
+              "type": "string",
+              "enum": [
+                "close_subagent"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RuntimePolicyScope": {
+      "description": "Which settings a policy write changes.",
+      "oneOf": [
+        {
+          "description": "This Session's effective settings.",
+          "type": "string",
+          "enum": [
+            "session"
+          ]
+        },
+        {
+          "description": "What new Sessions start with.",
+          "type": "string",
+          "enum": [
+            "defaults"
+          ]
         }
       ]
     },

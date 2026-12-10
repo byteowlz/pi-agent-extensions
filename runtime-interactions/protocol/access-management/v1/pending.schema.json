@@ -1,0 +1,150 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PendingAccessList",
+  "type": "object",
+  "required": [
+    "items",
+    "version"
+  ],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PendingAccess"
+      }
+    },
+    "version": {
+      "$ref": "#/definitions/RuntimeVersion"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AccessArea": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "machines",
+            "sudo"
+          ]
+        },
+        {
+          "description": "SSH-agent identities. Clients present these with Machines (owner 2026-11-22).",
+          "type": "string",
+          "enum": [
+            "keys"
+          ]
+        },
+        {
+          "description": "Task credentials released to this Session (kyz). Clients present these as Keys.",
+          "type": "string",
+          "enum": [
+            "credentials"
+          ]
+        }
+      ]
+    },
+    "PendingAccess": {
+      "description": "A tool call that is waiting for access the human has not given yet (owner 2026-11-22: one typed request instead of separate short-lived popups).\n\nMetadata only. It is not an approval, a grant or a prompt: steps are satisfied through the ordinary access areas and the source's own protected entry. Latest observation only; a client never infers, caches or replays one.",
+      "type": "object",
+      "required": [
+        "created_at_ms",
+        "expires_at_ms",
+        "id",
+        "reason",
+        "steps",
+        "subject"
+      ],
+      "properties": {
+        "created_at_ms": {
+          "$ref": "#/definitions/RuntimeRevision"
+        },
+        "expires_at_ms": {
+          "description": "The source gives up then and reports the tool call as unanswered.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeRevision"
+            }
+          ]
+        },
+        "id": {
+          "description": "Source-issued for this wait; a later wait for the same thing has another id.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeId"
+            }
+          ]
+        },
+        "reason": {
+          "description": "The agent's stated reason, possibly empty. Never a command line or a value.",
+          "type": "string"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PendingAccessStep"
+          }
+        },
+        "subject": {
+          "description": "What is waiting, for example \"sudo on build-box\".",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PendingAccessStep": {
+      "description": "One thing the waiting tool call still needs, in the order it will be needed.",
+      "type": "object",
+      "required": [
+        "area",
+        "label",
+        "state"
+      ],
+      "properties": {
+        "area": {
+          "description": "Where a client can satisfy it: `keys` (SSH identities), `sudo` or `credentials`. Never `machines`: that area is read-only metadata.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/AccessArea"
+            }
+          ]
+        },
+        "label": {
+          "description": "For example \"SSH key for build-box\". Presentation text, not an identity.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/PendingAccessStepState"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PendingAccessStepState": {
+      "type": "string",
+      "enum": [
+        "waiting",
+        "done"
+      ]
+    },
+    "RuntimeId": {
+      "description": "Opaque source-issued identity. Names, timestamps and visible order are not IDs.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "RuntimeRevision": {
+      "description": "JSON-safe revision, independent from a request revision or generation.",
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 9007199254740991.0,
+      "minimum": 0.0
+    },
+    "RuntimeVersion": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1.0,
+      "minimum": 1.0
+    }
+  }
+}

@@ -115,6 +115,7 @@ test("per-operation envelope checks keep ids, generations and raw args intact", 
 			dispatch({
 				op: "policy_apply",
 				expected: { generation: "fixture-runtime", revision: 4 },
+				scope: "session",
 				changes: [{ setting: "allowed_models", value: ["fixture/model"] }],
 			})
 		)

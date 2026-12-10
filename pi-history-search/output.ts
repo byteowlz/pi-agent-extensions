@@ -22,6 +22,13 @@ const branch = Type.Object({
 	alias: Type.Optional(text),
 });
 const match = Type.Object({ msgIndex: Type.Integer(), role: text, snippet: text, matchPosition: Type.Optional(Type.Integer()) });
+const decision = Type.Object({
+	probability: Type.Number(),
+	strength: Type.Optional(Type.Number()),
+	evidenceIndex: Type.Optional(Type.Integer()),
+	evidenceProbability: Type.Optional(Type.Number()),
+	evidence: Type.Optional(text),
+});
 const message = Type.Object({ msgIndex: Type.Integer(), role: text, text });
 const error = Type.Object({ ok: Type.Literal(false), action: text, error: Type.Object({ code: text, message: text }) });
 const common = {
@@ -49,12 +56,14 @@ export const historyOutputSchemas = {
 					completeness: Type.Literal("unknown"),
 					matches: Type.Array(match),
 					branch: Type.Optional(branch),
+					decision: Type.Optional(decision),
 				})
 			),
 			attempts: Type.Array(text),
 			warnings: Type.Array(text),
 			filters: Type.Object({ project: Type.Optional(text), roleFilter: text, evidenceRoles: text }),
 			limits: Type.Object({ candidateSessionsPerProject: Type.Integer(), passagesPerMessage: Type.Integer() }),
+			decision: Type.Optional(Type.Object({ model: text, degraded: Type.Boolean(), belowThreshold: Type.Integer() })),
 		}),
 	]),
 	branches: Type.Union([

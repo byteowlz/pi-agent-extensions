@@ -13,19 +13,22 @@ Shared files are written to the --dir directory (also fixed in the manifest,
 never supplied by the phone) and only their resulting PATH is sent to the
 session, so large payloads never cross the socket or enter the transcript.
 
-Exit code is always 0 with a JSON result on stdout, so the phone shows a
-readable message instead of an opaque failure.
+Success returns a JSON result on stdout. Rejections also write a readable
+error to stderr and exit nonzero so xlatch reports a failed job.
 """
 
 import base64
 import binascii
 import errno
+import fcntl
 import json
 import os
 import re
 import shutil
 import socket
 import sys
+import time
+import uuid
 
 CONNECT_TIMEOUT_S = 5.0
 REPLY_TIMEOUT_S = 15.0
@@ -36,6 +39,9 @@ SAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 def emit(doc):
     sys.stdout.write(json.dumps(doc))
     sys.stdout.flush()
+    if doc.get("ok") is False:
+        sys.stderr.write(str(doc.get("text") or "pi bridge rejected the share") + "\n")
+        raise SystemExit(1)
     raise SystemExit(0)
 
 
@@ -102,6 +108,8 @@ def write_file(directory, name, blob=None, source=None):
                         shutil.copyfileobj(incoming, destination, length=1024 * 1024)
                 else:
                     destination.write(blob)
+                destination.flush()
+                os.fsync(destination.fileno())
             return candidate, os.path.getsize(candidate)
         except OSError:
             try:
@@ -170,63 +178,130 @@ def build_payload(doc, directory):
     emit({"ok": False, "text": "pi bridge: nothing shareable in input (expected text or file)."})
 
 
-def main():
-    opts = parse_args(sys.argv)
-    sock_path = opts["socket"]
-    doc = read_input()
+def durable_payload(sock_path, doc, directory):
+    """An installed listener binds the mailbox; callers cannot choose its owner."""
+    owner = sock_path + ".owner.json"
+    if not os.path.exists(owner):
+        return None, None
+    with open(owner, encoding="utf-8") as source:
+        session_id = json.load(source).get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("Mailbox has no session owner")
+    mailbox = sock_path + ".mailbox"
+    os.makedirs(mailbox, mode=0o700, exist_ok=True)
+    lock_fd = os.open(os.path.join(mailbox, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(lock_fd, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if len([name for name in os.listdir(mailbox) if name.endswith(".json")]) >= 50:
+            raise ValueError("50 shares are already waiting; resume the receiving Pi session first")
+        payload = build_payload(doc, directory)
+        delivery_id = uuid.uuid4().hex
+        payload.update(mailbox_id=delivery_id, mailbox_session=session_id)
+        record = json.dumps({"id": delivery_id, "session_id": session_id, "created_at": time.time(), "payload": payload}).encode("utf-8")
+        if len(record) > 512 * 1024:
+            raise ValueError("Mailbox message exceeds 512 KiB")
+        final = os.path.join(mailbox, delivery_id + ".json")
+        temporary = final + ".tmp"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as target:
+                target.write(record)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary, final)
+            directory_fd = os.open(mailbox, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        return payload, final
 
+
+def queued(record):
+    if record and not os.path.exists(record):
+        emit({"ok": True, "delivery": "immediate", "text": "Accepted by the receiving Pi session."})
+    if record:
+        emit({"ok": True, "delivery": "parked", "text": "Saved on the server for the original Pi session. It will be delivered when that session resumes."})
+
+
+def fail(record, message):
+    queued(record)
+    emit({"ok": False, "text": message})
+
+
+def connect_session(sock_path, record):
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connection.settimeout(CONNECT_TIMEOUT_S)
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(CONNECT_TIMEOUT_S)
-        s.connect(sock_path)
+        connection.connect(sock_path)
+        return connection
     except (FileNotFoundError, ConnectionRefusedError):
-        emit({
-            "ok": False,
-            "text": "pi session is not connected. In the target pi session run /xlatch and choose Connect.",
-        })
+        fail(record, "pi session is not connected. In the target pi session run /xlatch and choose Connect.")
     except PermissionError:
-        emit({"ok": False, "text": "pi bridge: permission denied on the session socket."})
+        fail(record, "pi bridge: permission denied on the session socket.")
     except OSError as exc:
-        emit({"ok": False, "text": f"pi bridge: cannot reach the session socket ({exc.__class__.__name__})."})
+        fail(record, f"pi bridge: cannot reach the session socket ({exc.__class__.__name__}).")
 
-    # Only persist the file once a session is known to be listening.
-    payload = build_payload(doc, opts["dir"])
 
+def receive_reply(connection, payload, record):
     try:
-        s.settimeout(REPLY_TIMEOUT_S)
-        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-
+        connection.settimeout(REPLY_TIMEOUT_S)
+        connection.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         chunks = bytearray()
         while b"\n" not in chunks and len(chunks) < MAX_REPLY_BYTES:
-            chunk = s.recv(4096)
+            chunk = connection.recv(4096)
             if not chunk:
                 break
             chunks.extend(chunk)
     except socket.timeout:
-        emit({"ok": False, "text": "pi session did not acknowledge in time."})
+        fail(record, "pi session did not acknowledge in time.")
     except OSError as exc:
-        emit({"ok": False, "text": f"pi bridge: transport error ({exc.__class__.__name__})."})
+        fail(record, f"pi bridge: transport error ({exc.__class__.__name__}).")
     finally:
-        try:
-            s.close()
-        except OSError:
-            pass
+        connection.close()
+    return checked_reply(bytes(chunks).split(b"\n", 1)[0], record)
 
-    line = bytes(chunks).split(b"\n", 1)[0].decode("utf-8", "replace").strip()
-    if not line:
-        emit({"ok": False, "text": "pi session closed the connection without acknowledging."})
 
+def checked_reply(line, record):
+    if not line.strip():
+        fail(record, "pi session closed the connection without acknowledging.")
     try:
         reply = json.loads(line)
-    except Exception:
-        emit({"ok": False, "text": "pi session sent a malformed acknowledgment."})
+    except (ValueError, UnicodeError):
+        fail(record, "pi session sent a malformed acknowledgment.")
+    if not isinstance(reply, dict):
+        fail(record, "pi session sent an invalid acknowledgment.")
+    if not reply.get("ok"):
+        fail(record, str(reply.get("error") or reply.get("text") or "pi session rejected the content."))
+    return reply
 
-    if not isinstance(reply, dict) or not reply.get("ok"):
-        detail = ""
-        if isinstance(reply, dict):
-            detail = str(reply.get("error") or reply.get("text") or "")
-        emit({"ok": False, "text": detail or "pi session rejected the content."})
 
+def finish_record(record):
+    try:
+        os.unlink(record)
+    except FileNotFoundError:
+        # The receiving extension normally removes it before acknowledging.
+        return
+
+
+def main():
+    opts = parse_args(sys.argv)
+    doc = read_input()
+    try:
+        payload, record = durable_payload(opts["socket"], doc, opts["dir"])
+    except ValueError as exc:
+        emit({"ok": False, "text": f"pi bridge: could not save to the session mailbox ({exc})."})
+    except OSError:
+        emit({"ok": False, "text": "pi bridge: mailbox storage is unavailable. Check server storage and permissions."})
+    connection = connect_session(opts["socket"], record)
+    if payload is None:
+        payload = build_payload(doc, opts["dir"])
+    reply = receive_reply(connection, payload, record)
+    if record and reply.get("delivery") != "parked":
+        finish_record(record)
     emit({
         "ok": True,
         "text": str(reply.get("text") or "Delivered to pi."),

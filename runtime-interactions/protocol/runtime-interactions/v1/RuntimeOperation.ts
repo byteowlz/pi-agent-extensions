@@ -4,10 +4,11 @@ import type { RuntimeGeneration } from "./RuntimeGeneration";
 import type { RuntimeId } from "./RuntimeId";
 import type { RuntimePermissionDecision } from "./RuntimePermissionDecision";
 import type { RuntimePolicyChange } from "./RuntimePolicyChange";
+import type { RuntimePolicyScope } from "./RuntimePolicyScope";
 import type { RuntimeQueueAction } from "./RuntimeQueueAction";
 import type { RuntimeRevision } from "./RuntimeRevision";
 
 /**
  * Untrusted requests contain comparisons only; Session routing/actor authority is external.
  */
-export type RuntimeOperation = { "op": "capabilities" } | { "op": "command_catalog" } | { "op": "command_dispatch", catalogGeneration: RuntimeGeneration, commandId: RuntimeId, args: string, } | { "op": "permission_snapshot" } | { "op": "permission_decide", producerGeneration: RuntimeGeneration, handleId: RuntimeId, requestRevision: RuntimeRevision, controllerId: RuntimeId, controllerGeneration: RuntimeGeneration, decision: RuntimePermissionDecision, optionId: RuntimeId | null, } | { "op": "policy_read" } | { "op": "policy_apply", expected: RuntimeCursor, changes: Array<RuntimePolicyChange>, } | { "op": "queue_snapshot" } | { "op": "queue_apply", expected: RuntimeCursor, action: RuntimeQueueAction, } | { "op": "error_list", afterEventId: RuntimeId | null, } | { "op": "receipt_get", operationId: RuntimeId, };
+export type RuntimeOperation = { "op": "capabilities" } | { "op": "command_catalog" } | { "op": "command_dispatch", catalogGeneration: RuntimeGeneration, commandId: RuntimeId, args: string, } | { "op": "permission_snapshot" } | { "op": "permission_decide", producerGeneration: RuntimeGeneration, handleId: RuntimeId, requestRevision: RuntimeRevision, controllerId: RuntimeId, controllerGeneration: RuntimeGeneration, decision: RuntimePermissionDecision, optionId: RuntimeId | null, } | { "op": "policy_read" } | { "op": "policy_apply", expected: RuntimeCursor, scope: RuntimePolicyScope, changes: Array<RuntimePolicyChange>, } | { "op": "queue_snapshot" } | { "op": "queue_apply", expected: RuntimeCursor, action: RuntimeQueueAction, } | { "op": "error_list", afterEventId: RuntimeId | null, } | { "op": "receipt_get", operationId: RuntimeId, };

@@ -25,6 +25,8 @@ export interface RecallParams {
 	mode?: SearchMode;
 	maxTotalChars?: number;
 	verbose?: boolean;
+	/** Override the configured decision-model rerank for this call. */
+	decide?: boolean;
 }
 export interface RecallHit extends HistoryHit {
 	completeness: "unknown";
@@ -40,6 +42,7 @@ export interface RecallReport {
 	truncated: boolean;
 	filters: { project?: string; roleFilter: RoleFilter; evidenceRoles: string };
 	limits: { candidateSessionsPerProject: number; passagesPerMessage: number };
+	decision?: { model: string; degraded: boolean; belowThreshold: number };
 }
 export interface RecallProject {
 	dir: string;

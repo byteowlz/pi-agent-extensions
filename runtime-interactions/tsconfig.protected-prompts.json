@@ -1,0 +1,13 @@
+{
+  "extends": "../tsconfig.json",
+  "include": [
+    "protected-prompts.ts",
+    "private-ui.ts",
+    "private-ui-flow.ts",
+    "protocol/protected-prompts/v1/fixture-types.ts",
+    "../pi-ssh-key/index.ts",
+    "../pi-sudo/index.ts",
+    "../pi-kyz/index.ts"
+  ],
+  "exclude": ["node_modules", "**/node_modules", "../archive/**"]
+}

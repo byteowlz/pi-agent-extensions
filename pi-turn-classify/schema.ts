@@ -249,7 +249,7 @@ export function buildQuestions(projects: ProjectCandidate[], options: BuildOptio
 
 export interface SystemOneQuestion {
 	type: "choice" | "noul" | "score";
-	instructions: string;
+	instructions?: string;
 	criteria: Record<string, string | null> | string[] | { true?: string; false?: string } | null;
 }
 
@@ -420,14 +420,7 @@ export function scoreLevelId(question: QuestionSpec, score: number): string {
 // The rendered card
 // ---------------------------------------------------------------------------
 
-export interface TurnCardAnswers extends AnswerMap {
-	project?: AnswerValue;
-	project_mismatch?: AnswerValue;
-	activity?: AnswerValue;
-	status?: AnswerValue;
-	needs?: AnswerValue;
-	artifact?: AnswerValue;
-}
+export type TurnCardAnswers = AnswerMap;
 
 export interface TurnCard {
 	version: 1;

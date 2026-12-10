@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.2
+
+- Abort a Pi turn if its required EAVS client contract cannot prepare safely. Leave the protected prompt unchanged on preparation failure and keep final transport validation.
+
+## 0.3.1
+
+- Report known native malformed-response/function-call and transport failures as
+  errors even when an OpenAI-compatible upstream normalizes them to `stop`.
+  Preserve partial output, usage, response identity and the native stop code.
+- Report empty and reasoning-only normal stops distinctly when a native cause is
+  unavailable. Do not claim they are malformed, infer free usage, retry, change
+  routes or automatically continue length checkpoints.
+- Preserve caller stream instrumentation. Cover the real Pi agent loop (failed
+  tools are not executed), exact reasoning replay, foreign-model stripping and
+  cancellation with offline regressions. `just test-eavs` / `just check-eavs` run
+  the scoped gates. This does not establish an upstream model reliability cure.
+
+## 0.3.0
+
+- Restore matching assistant model provenance only at native dispatch, so
+  gateway-qualified transcript IDs do not trigger cross-model tool-ID conversion
+  or signed-thinking loss. Preserve opaque tool IDs and persisted history.
+- Add opt-in actual Pi → authenticated eavs → pinned AI-emulator integration:
+  all three native formats/tool loops, synthetic signature continuity, 429
+  no-replay, stream cuts, cancellation and authorization denial. No real inference.
+
+- Keep local runtime discovery in the gateway and consume its scoped catalog in
+  this extension. Native-codec coverage preserves loaded instance IDs and refuses
+  stale selected instances after withdrawal, without a replacement or transport.
+  No local scanner, SDK dependency or second extension is introduced.
+
+- Add the required `claude-agent-v1` compatibility contract, preserved through
+  scoped discovery and cache restoration. Unknown versions cannot downgrade to
+  ordinary Anthropic traffic.
+- Prepare Pi's default scaffolding through structured prompt options and hand off
+  exact final instructions after request instrumentation. Preserve user context,
+  custom roles, skills, rules and tool selection; reject opaque forced prompts.
+- Include offline tests using real Pi native serialization. This is not an SDK
+  worker or a claim of working subscription access; no paid fallback is enabled.
+
 ## 0.2.8
 
 - Provider/model `compat` is now read in both spellings. EAVS catalogs publish

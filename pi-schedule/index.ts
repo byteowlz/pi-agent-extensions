@@ -33,6 +33,7 @@ import { Type } from "typebox";
 
 import { herdrDrop, herdrResume, herdrSleeping } from "./herdr.js";
 import { MAX_QUEUE_AGE_MS, type QueuedDelivery, drainQueue, ensureDeliverer, startInbox } from "./inbox.js";
+import { registerLazy } from "./lazy.js";
 import {
 	type ScheduleScope,
 	type ScheduledAction,
@@ -75,6 +76,8 @@ import {
 	wakeMessage,
 	wakeSummary,
 } from "./sleep.js";
+
+import { registerRecoveryWakeBridge } from "./recovery.js";
 
 const SLEEP_TOOL_NAME = "sleep";
 
@@ -148,6 +151,7 @@ interface ArmedAction {
 }
 
 export default function piSchedule(pi: ExtensionAPI): void {
+	registerLazy(pi);
 	let armed: ArmedAction[] = [];
 	let ctxRef: ExtensionContext | undefined;
 	/** Deliveries parked because pi was compacting when a timer fired. */
@@ -518,10 +522,12 @@ export default function piSchedule(pi: ExtensionAPI): void {
 	let sleepConfig: SleepConfig = { ...DEFAULT_SLEEP_CONFIG };
 	/** Live timers for pending wakes, keyed by wake id. */
 	const sleepTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	const recoveryWakes = new Map<string, () => void>();
 
 	const disarmSleeps = (): void => {
 		for (const timer of sleepTimers.values()) clearTimeout(timer);
 		sleepTimers.clear();
+		recoveryWakes.clear();
 		stopSleepTicker();
 	};
 
@@ -593,7 +599,11 @@ export default function piSchedule(pi: ExtensionAPI): void {
 		const wake = readWakes(key).find((candidate) => candidate.id === wakeId);
 		if (!wake) return;
 		clearWake(key, wakeId);
-		deliverWake(key, wake);
+		if (wake.recoveryToken) {
+			const resume = recoveryWakes.get(wake.recoveryToken);
+			recoveryWakes.delete(wake.recoveryToken);
+			resume?.();
+		} else deliverWake(key, wake);
 		publishSleepStatus(ctx);
 	};
 
@@ -602,6 +612,11 @@ export default function piSchedule(pi: ExtensionAPI): void {
 		const key = sessionKey(ctx);
 		const now = Date.now();
 		for (const wake of readWakes(key)) {
+			// Reload/session resume has no original guard capability: never replay recovery.
+			if (wake.recoveryToken) {
+				clearWake(key, wake.id);
+				continue;
+			}
 			const fireAt = Date.parse(wake.fireAt);
 			if (!Number.isFinite(fireAt)) {
 				clearWake(key, wake.id);
@@ -616,6 +631,50 @@ export default function piSchedule(pi: ExtensionAPI): void {
 		}
 		publishSleepStatus(ctx);
 	};
+
+	registerRecoveryWakeBridge(pi, {
+		context: () => ctxRef,
+		create: (request, durationMs) => {
+			const ctx = ctxRef;
+			if (!ctx) throw new Error("Session no longer available");
+			const key = request.sessionId;
+			const policy = JSON.stringify(loadSleepConfig(ctx.cwd));
+			const { wake } = addWake(key, {
+				note: "Retry unchanged request after provider reset/retry time.",
+				durationMs,
+				recoveryToken: request.token,
+			});
+			recoveryWakes.set(request.token, () => {
+				if (
+					ctxRef === ctx &&
+					ctx.sessionManager.getSessionId() === key &&
+					ctx.isIdle() &&
+					request.guard() &&
+					JSON.stringify(loadSleepConfig(ctx.cwd)) === policy
+				)
+					request.resume();
+			});
+			armWake(ctx, key, wake.id, wake.fireAt);
+			publishSleepStatus(ctx);
+			return {
+				isPending: () =>
+					recoveryWakes.has(request.token) &&
+					readWakes(key).some((candidate) => candidate.id === wake.id && candidate.recoveryToken === request.token),
+				cancel: () => {
+					// A cancelled/fired ID can be reused by a normal wake: match the owner token.
+					const owned = readWakes(key).some((candidate) => candidate.id === wake.id && candidate.recoveryToken === request.token);
+					const liveOwner = recoveryWakes.delete(request.token);
+					if (owned) clearWake(key, wake.id);
+					if (owned && liveOwner && ctxRef?.sessionManager.getSessionId() === key) {
+						const timer = sleepTimers.get(wake.id);
+						if (timer) clearTimeout(timer);
+						sleepTimers.delete(wake.id);
+					}
+					publishSleepStatus(ctxRef);
+				},
+			};
+		},
+	});
 
 	pi.registerMessageRenderer(WAKE_MESSAGE_TYPE, renderWakeMessage);
 
@@ -683,25 +742,32 @@ export default function piSchedule(pi: ExtensionAPI): void {
 	// rejected here so the user is never asked to approve a call that cannot work.
 	pi.on("tool_call", async (event, ctx) => {
 		if (event.toolName !== SLEEP_TOOL_NAME) return;
-		const input = event.input as Record<string, unknown>;
-		if (sleepConfig.mode === "off") return { block: true, reason: 'sleep is disabled (sleep.mode "off")' };
-		const raw = typeof input.duration === "string" ? input.duration : "";
-		const parsed = resolveDuration(raw, sleepConfig);
-		if ("error" in parsed) return { block: true, reason: `sleep refused: ${parsed.error}` };
-		if (sleepConfig.mode !== "ask") return;
-		if (!ctx.hasUI)
-			return {
-				block: true,
-				reason:
-					'sleep mode is "ask" and this session has no UI to approve it; set sleep.mode to "allow" in pi-schedule.json to permit it without prompting',
-			};
-		const note = typeof input.note === "string" && input.note.trim() ? ` — ${input.note.trim()}` : "";
-		const approved = await ctx.ui.confirm(
-			"Allow sleep?",
-			`The agent wants to sleep for ${formatInterval(parsed.durationMs)}${note} and end its turn until then.`
-		);
-		if (!approved) return { block: true, reason: "sleep was not approved; continue without waiting" };
-		return;
+		try {
+			const input = event.input as Record<string, unknown>;
+			const policy = loadSleepConfig(ctx.cwd);
+			if (policy.mode === "off") return { block: true, reason: 'sleep is disabled (sleep.mode "off")' };
+			const raw = typeof input.duration === "string" ? input.duration : "";
+			const parsed = resolveDuration(raw, policy);
+			if ("error" in parsed) return { block: true, reason: `sleep refused: ${parsed.error}` };
+			if (policy.mode !== "ask") return;
+			if (!ctx.hasUI)
+				return {
+					block: true,
+					reason:
+						'sleep mode is "ask" and this session has no UI to approve it; set sleep.mode to "allow" in pi-schedule.json to permit it without prompting',
+				};
+			const note = typeof input.note === "string" && input.note.trim() ? ` — ${input.note.trim()}` : "";
+			const session = sessionKey(ctx);
+			const approved = await ctx.ui.confirm(
+				"Allow sleep?",
+				`The agent wants to sleep for ${formatInterval(parsed.durationMs)}${note} and end its turn until then.`
+			);
+			if (approved === true && sessionKey(ctx) === session && JSON.stringify(loadSleepConfig(ctx.cwd)) === JSON.stringify(policy))
+				return;
+			return { block: true, reason: "sleep was not approved for the current session and policy" };
+		} catch {
+			return { block: true, reason: "sleep approval could not be verified; continue without waiting" };
+		}
 	});
 
 	pi.registerCommand("sleep", {
@@ -733,6 +799,7 @@ export default function piSchedule(pi: ExtensionAPI): void {
 					ctx.ui.notify(`sleep: no wake-up matches "${selector}"`, "error");
 					return;
 				}
+				recoveryWakes.delete(removed.recoveryToken ?? "");
 				const timer = sleepTimers.get(removed.id);
 				if (timer) {
 					clearTimeout(timer);
@@ -758,8 +825,7 @@ export default function piSchedule(pi: ExtensionAPI): void {
 		publishSleepStatus(ctx);
 	});
 
-	// One handler per event: keep arm/disarm in the existing lifecycle hooks so
-	// Map-based test fakes and real pi behave identically.
+	// Keep scheduler inbox/timer arm and disarm together in the lifecycle hooks.
 	/** Inbox socket for external schedulers (skdlr) + deliverer script. */
 	let inbox: { close: () => void; path: string } | undefined;
 
@@ -805,6 +871,7 @@ export default function piSchedule(pi: ExtensionAPI): void {
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
+		disarmSleeps();
 		ctxRef = ctx;
 		sleepConfig = loadSleepConfig(ctx.cwd);
 		if (sleepConfig.mode === "off") deactivateSleepTool();

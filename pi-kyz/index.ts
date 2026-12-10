@@ -1,339 +1,292 @@
-/**
- * pi-kyz — Automatic secret injection and scrubbing for pi agent sessions.
- *
- * Features:
- * 1. Bash env injection — overrides built-in bash tool, injects vault secrets as env vars
- * 2. Output scrubbing — scrubs secret values from ALL tool output (bash, read, grep, etc.)
- * 3. System prompt injection — adds available secret names so LLM knows to use $SECRET_NAME
- * 4. User bash injection — injects secrets into ! commands too
- * 5. /kyz command — lists secret names (never values)
- * 6. /kyz-set command — set a secret from within pi session
- * 7. /kyz-scope command — limit which secrets are injected by tag
- * 8. Tag-based scoping — only inject secrets matching specified tags
- *
- * Integration: CLI only — shells out to `kyz` binary on PATH.
- *
- * Install:
- *   Add to pi config extensions: ["path/to/pi-agent-extensions/pi-kyz"]
- */
-
-import { execFileSync, execSync } from "node:child_process";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+/** Human-only task credential entry; explicit local shell release, never ambient vault export. */
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createBashTool, createLocalBashOperations } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+	PRIVATE_CONTROL_EVENT,
+	type PrivateControlCall,
+	type PrivateUiOwner,
+	presentPrivateUi,
+} from "../runtime-interactions/private-ui.js";
+import { credentialManagement } from "./access-management.js";
+import {
+	type SavedDraft,
+	type SavedPorts,
+	addSavedCredential,
+	approveSavedSelection,
+	pickerFailureMessage,
+} from "./add-saved.js";
+import { FlowStopped, credentialFlow, unlockVault } from "./flow.js";
+import { askVariableName, fieldLabel, pickSavedField } from "./picker-prompt.js";
+import { presentLocal } from "./prompt.js";
+import { CredentialScope, PROMPT_TIMEOUT_CAP, SCOPE_WINDOW_CAP } from "./scope.js";
 import { type SecretValue, scrubText, scrubValue } from "./scrub.js";
+import { type SecretRequest, SecretSession, validateRequest } from "./session.js";
 import { secretStream } from "./stream.js";
+import { VaultPool } from "./vault-pool.js";
+import type { VaultOptions } from "./vault.js";
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
+type ShellResult = Awaited<ReturnType<ReturnType<typeof createBashTool>["execute"]>>;
 
-interface SecretSummary {
-	key: string;
-	service: string;
-	field_names: string[];
-	tags: string[];
-	updated_at: number;
+function cleanShellResult(result: ShellResult, secrets: readonly SecretValue[]): ShellResult {
+	return {
+		...result,
+		content: result.content.map((c) => (c.type === "text" ? { ...c, text: scrubText(c.text, secrets) } : c)),
+		details: scrubValue(result.details, secrets) as typeof result.details,
+		...(result.structuredContent !== undefined
+			? { structuredContent: scrubValue(result.structuredContent, secrets) as typeof result.structuredContent }
+			: {}),
+	};
 }
 
-interface SecretEntry {
-	service: string;
-	key: string;
-	fields: Record<string, string>;
-}
+/** State is deliberately per extension instance, never module-global or restored from history. */
+export default function (pi: ExtensionAPI, vaultOptions: VaultOptions = {}) {
+	let session = new SecretSession();
+	let lifetime = new AbortController();
+	let pending: { name: string; controller: AbortController } | undefined;
+	let savedDraft: SavedDraft | undefined;
+	const vaults = new VaultPool(vaultOptions);
+	let localOwner: PrivateUiOwner = { key: {}, signal: lifetime.signal };
+	const reset = () => {
+		lifetime.abort();
+		pending?.controller.abort();
+		pending = undefined;
+		savedDraft = undefined;
+		vaults.close();
+		session.forget();
+		session = new SecretSession();
+		lifetime = new AbortController();
+		localOwner = { key: {}, signal: lifetime.signal };
+	};
+	pi.on("session_start", reset);
+	pi.on("session_shutdown", reset);
+	pi.on("session_before_switch", reset);
+	pi.on("session_before_fork", reset);
+	pi.on("session_tree", reset);
 
-interface CachedSecrets {
-	/** Flat list of { name, value } for env injection and scrubbing. */
-	entries: Array<{ name: string; value: string }>;
-	/** Timestamp when cache was last refreshed. */
-	refreshedAt: number;
-}
-
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
-/** Cache TTL in milliseconds (5 minutes). */
-const CACHE_TTL_MS = 5 * 60 * 1000;
-
-/** Active tag scope — when set, only secrets with matching tags are injected. */
-let activeTagScope: string[] = [];
-
-// ---------------------------------------------------------------------------
-// kyz CLI helpers
-// ---------------------------------------------------------------------------
-
-function kyzAvailable(): boolean {
-	try {
-		execSync("kyz vault status --json", {
-			timeout: 5000,
-			stdio: ["pipe", "pipe", "pipe"],
-		});
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-function kyzVaultUnlocked(): boolean {
-	try {
-		const out = execSync("kyz vault status --json", {
-			timeout: 5000,
-			encoding: "utf-8",
-			stdio: ["pipe", "pipe", "pipe"],
-		});
-		const status = JSON.parse(out);
-		return status.unlocked === true;
-	} catch {
-		return false;
-	}
-}
-
-function kyzListAllSecrets(): SecretSummary[] {
-	try {
-		// List all services first
-		const servicesOut = execSync("kyz list --json", {
-			timeout: 5000,
-			encoding: "utf-8",
-			stdio: ["pipe", "pipe", "pipe"],
-		});
-		const defaultEntries = JSON.parse(servicesOut).entries ?? [];
-
-		// TODO: if we need cross-service listing, iterate services
-		return defaultEntries as SecretSummary[];
-	} catch {
-		return [];
-	}
-}
-
-function kyzGetSecret(service: string, key: string): SecretEntry | null {
-	try {
-		const out = execFileSync("kyz", ["get", "--json", "--service", service, key], {
-			timeout: 5000,
-			encoding: "utf-8",
-			stdio: ["pipe", "pipe", "pipe"],
-		});
-		return JSON.parse(out) as SecretEntry;
-	} catch {
-		return null;
-	}
-}
-
-function kyzSetSecret(service: string, key: string, value: string): boolean {
-	try {
-		execFileSync("kyz", ["set", "--service", service, key], {
-			timeout: 5000,
-			input: value,
-			stdio: ["pipe", "pipe", "pipe"],
-		});
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-function kyzSetSecretFields(service: string, key: string, fields: Record<string, string>): boolean {
-	try {
-		const args = ["set", "--service", service, key];
-		for (const [field, value] of Object.entries(fields)) {
-			args.push("--field", `${field}=${value}`);
+	/** `expected`: present only to that controller; no local fallback, no other owner. */
+	const request = async (
+		input: SecretRequest,
+		ctx: ExtensionContext,
+		signal?: AbortSignal,
+		reuseExisting = true,
+		expected?: PrivateUiOwner
+	) => {
+		let spec: SecretRequest;
+		try {
+			spec = validateRequest(input);
+		} catch {
+			return { status: "invalid" as const };
 		}
-		execFileSync("kyz", args, {
-			timeout: 5000,
-			stdio: ["pipe", "pipe", "pipe"],
-		});
-		return true;
-	} catch {
-		return false;
-	}
-}
+		if (pending) return { status: "busy" as const };
+		if (signal?.aborted) return { status: "cancelled" as const };
+		const active = reuseExisting && spec.ttl_seconds === undefined && session.status().find((g) => g.name === spec.name);
+		if (active) return { status: "granted" as const, ...active, reused: true, delivery: "session-shell-environment" as const };
+		const owner = session;
+		const token = { name: spec.name, controller: new AbortController() };
+		pending = token;
+		const scope = new CredentialScope(lifetime.signal, token.controller, signal, () => owner === session);
+		// A different presenting owner then invalidates the request instead of answering it.
+		if (expected) scope.bind(expected);
+		try {
+			const answer = await credentialFlow(spec, {
+				signal: scope.signal,
+				check: scope.check,
+				ask: async (prompt) => {
+					const bounded = { ...prompt, timeoutMs: scope.remaining() };
+					return await presentPrivateUi(pi.events, {
+						prompt: bounded,
+						signal: scope.signal,
+						onOwner: scope.bind,
+						local: (ownedSignal) => {
+							if (expected) return Promise.resolve({ kind: "unavailable" as const });
+							scope.local(localOwner);
+							return presentLocal(ctx, bounded, ownedSignal);
+						},
+					});
+				},
+				vault: async () => {
+					scope.check();
+					try {
+						return await vaults.get(spec.name, {
+							cwd: ctx.cwd,
+							owner: scope.custody(localOwner),
+							lifetime: lifetime.signal,
+							request: scope.signal,
+						});
+					} catch {
+						throw new FlowStopped("unavailable");
+					}
+				},
+			});
+			scope.check();
+			if (answer.kind === "stored") return { status: "stored" as const, name: spec.name, storage: "encrypted-vault" as const };
+			const receipt = owner.grant(spec, answer.value);
+			return { status: "granted" as const, ...receipt, stored: answer.stored, delivery: "session-shell-environment" as const };
+		} catch (error) {
+			// UI/child errors can contain submitted input. Only fixed public reasons escape.
+			if (scope.expired) return { status: "expired" as const };
+			if (scope.cancelled) return { status: "cancelled" as const };
+			return { status: error instanceof FlowStopped ? error.status : ("failed" as const) };
+		} finally {
+			scope.close();
+			if (pending === token) pending = undefined;
+		}
+	};
 
-function kyzExecWithSecrets(command: string): { ok: boolean; output: string } {
-	try {
-		const out = execFileSync("kyz", ["exec", "--", "bash", "-lc", command], {
-			timeout: 120000,
-			encoding: "utf-8",
-			stdio: ["pipe", "pipe", "pipe"],
-		});
-		return { ok: true, output: out };
-	} catch (err) {
-		const msg = err instanceof Error ? err.message : "kyz exec failed";
-		return { ok: false, output: msg };
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Secret loading and caching
-// ---------------------------------------------------------------------------
-
-let secretCache: CachedSecrets | null = null;
-// Scope changes/cache expiry affect injection, not redaction of in-flight results.
-const knownSecrets: SecretValue[] = [];
-
-function loadSecrets(): CachedSecrets {
-	// Return cached if fresh
-	if (secretCache && Date.now() - secretCache.refreshedAt < CACHE_TTL_MS) {
-		return secretCache;
-	}
-
-	if (!kyzAvailable() || !kyzVaultUnlocked()) {
-		return { entries: [], refreshedAt: Date.now() };
-	}
-
-	const summaries = kyzListAllSecrets();
-	const entries: Array<{ name: string; value: string }> = [];
-
-	for (const summary of summaries) {
-		// Apply tag scope filter
-		if (activeTagScope.length > 0) {
-			const tags = summary.tags ?? [];
-			if (!activeTagScope.some((t) => tags.includes(t))) {
-				continue;
+	const forget = (name: string) => {
+		if (name === "all" || name === pending?.name) pending?.controller.abort();
+		session.forget(name === "all" ? undefined : name);
+		vaults.close(name === "all" ? undefined : name);
+		return { status: "forgotten" as const, scope: "future-injection-only" as const };
+	};
+	// The phone's Keys panel: value-free listing, exact forget, and a provide that
+	// runs the same protected flow as /kyz-set for the calling controller only.
+	const manageCredentials = credentialManagement<ExtensionContext>(() => lifetime.signal, {
+		inventory: () => session.inventory(),
+		provide: async (spec, ctx, signal, owner) =>
+			(await request({ ...spec, reason: "Provided by the Session controller from the Keys panel" }, ctx, signal, false, owner))
+				.status,
+		forget: (name) => {
+			forget(name);
+		},
+	});
+	pi.events?.on?.(PRIVATE_CONTROL_EVENT, (value) => {
+		if (value && typeof value === "object") manageCredentials(value as PrivateControlCall<ExtensionContext>);
+	});
+	pi.events?.on?.(PRIVATE_CONTROL_EVENT, (value) => {
+		if (!value || typeof value !== "object") return;
+		const call = value as PrivateControlCall<ExtensionContext>;
+		if (call.namespace !== "kyz" || call.response) return;
+		call.response = (async () => {
+			if (!call.context || call.signal.aborted) return { status: "cancelled" };
+			if (call.action === "request") return request(call.params as unknown as SecretRequest, call.context, call.signal);
+			if (call.action === "status" && Object.keys(call.params).length === 0) return { status: "ok", grants: session.status() };
+			if (call.action === "capabilities" && Object.keys(call.params).length === 0)
+				return {
+					status: "available",
+					actions: ["request", "status", "forget"],
+					storage: "personal-vault-agent-env-value",
+					delivery: "agent-bash-and-native-user-bash",
+					default_lifetime: "session",
+					saved_picker: "native-kyz-add-command",
+					explicit_timeout_seconds: { minimum: 1, maximum: 3600 },
+				};
+			if (call.action === "forget" && Object.keys(call.params).length === 1 && typeof call.params.name === "string") {
+				try {
+					if (call.params.name !== "all") validateRequest({ name: call.params.name, reason: "Human revocation" });
+				} catch {
+					return { status: "invalid" };
+				}
+				return forget(call.params.name);
 			}
-		}
+			return { status: "invalid" };
+		})();
+	});
 
-		const entry = kyzGetSecret(summary.service, summary.key);
-		if (!entry) continue;
+	pi.registerTool({
+		name: "request_secret",
+		label: "Request Credential",
+		description:
+			"Ask the human for one task credential outside chat using protected entry in the TUI or a negotiated pi-tui-rpc controller. No value argument or returned secret. Explicit compatibility release to this Pi session's future agent bash tool and native ! commands for the rest of this session by default, or an explicitly requested timeout; commands can read/transmit it. Not broker isolation, provider-token expiry or OS confinement. Choose session-only entry or encrypted create-only storage/reuse of personal agent/ENV_NAME#value. Vault unlock is separate from fresh release approval; no shared CLI session or automatic full-vault loading. Clients without protected entry fail closed.",
+		promptSnippet: "Request a task credential through a masked human-only dialog, never chat",
+		promptGuidelines: [
+			"Keep reason to one short sentence about the task. Do not include storage advice, setup instructions or claims about account entitlements.",
+			"The human can use /kyz-add to select any saved personal-vault field into this session. Do not enumerate the vault or ask them to paste values in chat.",
+			"Use request_secret for missing credentials. Supply only the environment variable name and reason, never a secret value. Omit ttl_seconds for session-long access; set it only when the human explicitly requests a timeout. Reuse available session credentials without asking again. Do not ask for credentials in chat. A decline is not permission to try a different collection path.",
+		],
+		executionMode: "sequential",
+		parameters: Type.Object(
+			{
+				name: Type.String({
+					pattern: "^[A-Z][A-Z0-9_]{1,63}$",
+					description: "Exact credential environment variable, e.g. SERVICE_API_KEY; no shell/runtime configuration names",
+				}),
+				reason: Type.String({
+					minLength: 1,
+					maxLength: 500,
+					description: "Explain what needs this credential; not an authorization assertion",
+				}),
+				ttl_seconds: Type.Optional(
+					Type.Integer({
+						minimum: 1,
+						maximum: 3600,
+						description:
+							"Optional explicitly requested timeout in seconds; omit for the rest of this session. Cannot recall values already released",
+					})
+				),
+			},
+			{ additionalProperties: false }
+		),
+		async execute(_id, params, signal, _update, ctx) {
+			const receipt = await request(params, ctx, signal);
+			return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: receipt };
+		},
+	});
 
-		for (const [fieldName, fieldValue] of Object.entries(entry.fields)) {
-			// Build env var name: SERVICE_KEY_FIELD (uppercased)
-			// For single-value entries with field "value", just use SERVICE_KEY
-			const envName =
-				fieldName === "value"
-					? `${entry.service}_${entry.key}`.toUpperCase().replace(/[^A-Z0-9]/g, "_")
-					: `${entry.service}_${entry.key}_${fieldName}`.toUpperCase().replace(/[^A-Z0-9]/g, "_");
-
-			entries.push({ name: envName, value: fieldValue });
-		}
-	}
-
-	for (const entry of entries) {
-		if (!knownSecrets.some((known) => known.value === entry.value)) knownSecrets.push(entry);
-	}
-	secretCache = { entries, refreshedAt: Date.now() };
-	return secretCache;
-}
-
-function invalidateCache(): void {
-	secretCache = null;
-}
-
-// ---------------------------------------------------------------------------
-// Scrubbing
-// ---------------------------------------------------------------------------
-
-// Recursive JSON redaction lives in scrub.ts and is shared by the wrapper and hook.
-
-// ---------------------------------------------------------------------------
-// Extension entry point
-// ---------------------------------------------------------------------------
-
-export default function (pi: ExtensionAPI) {
-	const cwd = process.cwd();
-	const bashTool = createBashTool(cwd);
-
-	// -----------------------------------------------------------------------
-	// Scrub secrets from all tool results
-	// -----------------------------------------------------------------------
-	pi.on("tool_result", async (event, _ctx) => {
-		if (knownSecrets.length === 0) return;
+	pi.on("tool_result", (event) => {
+		const secrets = session.redactions;
+		if (!secrets.length) return;
 		return {
-			content: event.content.map((c) => (c.type === "text" ? { ...c, text: scrubText(c.text, knownSecrets) } : c)),
-			details: scrubValue(event.details, knownSecrets),
+			content: event.content.map((c) => (c.type === "text" ? { ...c, text: scrubText(c.text, secrets) } : c)),
+			details: scrubValue(event.details, secrets),
 			...(event.structuredContent !== undefined
-				? { structuredContent: scrubValue(event.structuredContent, knownSecrets) as typeof event.structuredContent }
+				? { structuredContent: scrubValue(event.structuredContent, secrets) as typeof event.structuredContent }
 				: {}),
 		};
 	});
 
-	// -----------------------------------------------------------------------
-	// Override built-in bash to inject secrets as env vars
-	// -----------------------------------------------------------------------
+	const baseBash = createBashTool(process.cwd());
 	pi.registerTool({
-		...bashTool,
-		description: `${bashTool.description}\n\nSecrets from kyz vault are automatically injected as environment variables.`,
-		async execute(id, params, signal, onUpdate, _ctx) {
-			const { entries } = loadSecrets();
-
-			const localOps = createLocalBashOperations();
-			const injectedBash = createBashTool(cwd, {
+		...baseBash,
+		description: `${baseBash.description}\nOnly credentials explicitly supplied through request_secret in this Pi session are added. No automatic vault enumeration. Output scrubbing is best effort, not an exfiltration barrier.`,
+		async execute(id, params, signal, onUpdate, ctx) {
+			const owner = session;
+			const local = createLocalBashOperations();
+			const tool = createBashTool(ctx.cwd, {
 				operations: {
-					exec: async (command, execCwd, options) => {
-						const stream = secretStream(knownSecrets, options.onData);
+					exec: async (command, cwd, options) => {
+						const stream = secretStream(owner.redactions, options.onData);
 						try {
-							return await localOps.exec(command, execCwd, { ...options, onData: stream.write });
+							return await local.exec(command, cwd, { ...options, onData: stream.write });
 						} finally {
 							stream.end();
 						}
 					},
 				},
-				spawnHook: ({ command, cwd: spawnCwd, env }) => {
-					const injectedEnv = { ...env };
-					for (const secret of entries) {
-						injectedEnv[secret.name] = secret.value;
-					}
-					return { command, cwd: spawnCwd, env: injectedEnv };
+				spawnHook: ({ command, cwd, env }) => {
+					const injected = { ...env };
+					if (owner === session) for (const { name, value } of owner.entries()) injected[name] = value;
+					return { command, cwd, env: injected };
 				},
 			});
-
 			try {
-				const result = await injectedBash.execute(
+				const result = await tool.execute(
 					id,
 					params,
 					signal,
-					onUpdate &&
-						((update) =>
-							onUpdate({
-								...update,
-								content: update.content.map((c) => (c.type === "text" ? { ...c, text: scrubText(c.text, knownSecrets) } : c)),
-								details: scrubValue(update.details, knownSecrets) as typeof update.details,
-								...(update.structuredContent !== undefined
-									? { structuredContent: scrubValue(update.structuredContent, knownSecrets) as typeof update.structuredContent }
-									: {}),
-							}))
+					onUpdate && ((r) => onUpdate(cleanShellResult(r, owner.redactions)))
 				);
-				return {
-					...result,
-					content: result.content.map((c) => (c.type === "text" ? { ...c, text: scrubText(c.text, knownSecrets) } : c)),
-					details: scrubValue(result.details, knownSecrets) as typeof result.details,
-					...(result.structuredContent !== undefined
-						? { structuredContent: scrubValue(result.structuredContent, knownSecrets) as typeof result.structuredContent }
-						: {}),
-				};
-			} catch (error) {
-				throw new Error(scrubText(error instanceof Error ? error.message : "Bash execution failed", knownSecrets));
+				return cleanShellResult(result, owner.redactions);
+			} catch {
+				throw new Error("Shell execution failed; credential-bearing diagnostics withheld.");
 			}
 		},
 	});
 
-	// -----------------------------------------------------------------------
-	// Inject secrets into user ! commands too
-	// -----------------------------------------------------------------------
 	pi.on("user_bash", () => {
-		const localOps = createLocalBashOperations();
+		const owner = session;
+		const local = createLocalBashOperations();
 		return {
 			operations: {
-				exec: async (
-					command: string,
-					execCwd: string,
-					options: {
-						onData: (data: Buffer) => void;
-						signal?: AbortSignal;
-						timeout?: number;
-						env?: NodeJS.ProcessEnv;
-					}
-				) => {
-					const { entries } = loadSecrets();
-					const injectedEnv: Record<string, string> = {};
-					for (const secret of entries) {
-						injectedEnv[secret.name] = secret.value;
-					}
-					const stream = secretStream(knownSecrets, options.onData);
+				exec: async (command, cwd, options) => {
+					const env = { ...options.env };
+					if (owner === session) for (const { name, value } of owner.entries()) env[name] = value;
+					const stream = secretStream(owner.redactions, options.onData);
 					try {
-						return await localOps.exec(command, execCwd, {
-							...options,
-							onData: stream.write,
-							env: { ...options.env, ...injectedEnv },
-						});
+						return await local.exec(command, cwd, { ...options, env, onData: stream.write });
+					} catch {
+						throw new Error("Shell execution failed; credential-bearing diagnostics withheld.");
 					} finally {
 						stream.end();
 					}
@@ -342,204 +295,176 @@ export default function (pi: ExtensionAPI) {
 		};
 	});
 
-	// -----------------------------------------------------------------------
-	// Inject secret names into system prompt
-	// -----------------------------------------------------------------------
-	pi.on("before_agent_start", async (event) => {
-		const cachedEntries = secretCache && Date.now() - secretCache.refreshedAt < CACHE_TTL_MS ? secretCache.entries : [];
-
-		// Never trigger vault IO on prompt send path.
-		if (cachedEntries.length === 0) {
-			return;
-		}
-
-		const names = cachedEntries.map((s) => `$${s.name}`).join(", ");
-		const tagInfo = activeTagScope.length > 0 ? `\nActive tag scope: ${activeTagScope.join(", ")}` : "";
-
-		const instruction = [
-			"\n## kyz — Secret Management",
-			`Available secrets (injected as env vars in bash): ${names}`,
-			"Use $SECRET_NAME in bash commands to reference secrets. Never ask the user for secret values.",
-			"Secret values are automatically scrubbed from command output.",
-			tagInfo,
-		].join("\n");
-
-		return { systemPrompt: event.systemPrompt + instruction };
+	pi.on("before_agent_start", (event) => {
+		const names = session.entries().map(({ name }) => `$${name}`);
+		if (!names.length) return;
+		return {
+			systemPrompt: `${event.systemPrompt}\nTask credentials available to local bash: ${names.join(", ")}. Use variable references, never print or inspect their values. Scrubbing is best effort, not a security boundary.`,
+		};
 	});
-
-	// -----------------------------------------------------------------------
-	// /kyz command — list secret names (never values)
-	// -----------------------------------------------------------------------
 	pi.registerCommand("kyz", {
-		description: "List kyz vault secrets (names only, never values)",
+		description: "Show active task credential names/expiry, never values",
 		handler: async (_args, ctx) => {
-			if (!kyzVaultUnlocked()) {
-				ctx.ui.notify("kyz vault is locked. Run 'kyz unlock' first.", "info");
-				return;
-			}
-
-			const summaries = kyzListAllSecrets();
-			if (summaries.length === 0) {
-				ctx.ui.notify("No secrets found in kyz vault.", "info");
-				return;
-			}
-
-			const scopeInfo = activeTagScope.length > 0 ? `\nActive scope: tags=[${activeTagScope.join(", ")}]` : "";
-
-			const list = summaries
-				.map((s) => {
-					const tags = s.tags?.length ? ` [${s.tags.join(", ")}]` : "";
-					return `  • ${s.service}/${s.key}  (${s.field_names.join(", ")})${tags}`;
-				})
-				.join("\n");
-
-			ctx.ui.notify(`Vault secrets:${scopeInfo}\n${list}`, "info");
+			const grants = session.status();
+			ctx.ui.notify(
+				grants.length
+					? grants.map((g) => `${g.name} ${g.expires_at === null ? "for this session" : `until ${g.expires_at}`}`).join("\n")
+					: "No keys added. Use /kyz-add to choose a saved field, or /kyz-set ENV_NAME to enter a new key.",
+				"info"
+			);
 		},
 	});
-
-	// -----------------------------------------------------------------------
-	// /kyz-set command — set a secret from within the session
-	// -----------------------------------------------------------------------
+	pi.registerCommand("kyz-add", {
+		description: "Fuzzy-pick any saved personal-vault field: /kyz-add [search] [--timeout SECONDS]",
+		handler: async (args, ctx) => {
+			if (ctx.mode !== "tui" || !ctx.hasUI) {
+				ctx.ui.notify(
+					"The saved-key picker needs the native Pi TUI. Use request_secret with an exact name from other clients.",
+					"warning"
+				);
+				return;
+			}
+			if (pending) {
+				ctx.ui.notify("Another key request is already open. Finish or cancel it first.", "warning");
+				return;
+			}
+			const owner = session;
+			const token = { name: "", controller: new AbortController() };
+			pending = token;
+			const scope = new CredentialScope(lifetime.signal, token.controller, ctx.signal, () => owner === session, SCOPE_WINDOW_CAP);
+			scope.local(localOwner);
+			try {
+				const result = await addSavedCredential(args, {
+					signal: scope.signal,
+					check: scope.check,
+					vault: () =>
+						vaults.picker({ cwd: ctx.cwd, owner: scope.custody(localOwner), lifetime: lifetime.signal, request: scope.signal }),
+					ask: async (prompt) => {
+						const bounded = { ...prompt, timeoutMs: Math.min(scope.remaining(), PROMPT_TIMEOUT_CAP) };
+						return await presentPrivateUi(pi.events, {
+							prompt: bounded,
+							signal: scope.signal,
+							onOwner: scope.bind,
+							local: (signal) => presentLocal(ctx, bounded, signal),
+						});
+					},
+					pick: (items, query) => pickSavedField(ctx, items, query, scope.signal),
+					onDraft: (draft) => {
+						savedDraft = draft;
+					},
+					name: (suggestion) => askVariableName(ctx, suggestion, scope.signal, () => scope.remaining()),
+					onName: (name) => {
+						scope.check();
+						token.name = name;
+					},
+				});
+				scope.check();
+				const receipt = owner.grant(result.request, result.value);
+				savedDraft = undefined;
+				ctx.ui.notify(
+					`${receipt.name} added ${result.request.ttl_seconds === undefined ? "for this session" : `for ${result.request.ttl_seconds} seconds`}. Values stay out of chat.`,
+					"info"
+				);
+			} catch (error) {
+				vaults.closePicker();
+				const failure = pickerFailureMessage(error);
+				if (error instanceof FlowStopped && (error.status === "conflict" || error.status === "missing")) savedDraft = undefined;
+				else if (savedDraft) failure.message += " Run /kyz-retry to reopen this choice.";
+				ctx.ui.notify(failure.message, failure.type);
+			} finally {
+				scope.close();
+				if (pending === token) pending = undefined;
+			}
+		},
+	});
+	pi.registerCommand("kyz-retry", {
+		description: "Reopen the last saved-field choice with its proposed name (/kyz-add to choose differently)",
+		handler: async (_args, ctx) => {
+			if (ctx.mode !== "tui" || !ctx.hasUI) {
+				ctx.ui.notify(
+					"The saved-key picker needs the native Pi TUI. Use request_secret with an exact name from other clients.",
+					"warning"
+				);
+				return;
+			}
+			if (pending) {
+				ctx.ui.notify("Another key request is already open. Finish or cancel it first.", "warning");
+				return;
+			}
+			const draft = savedDraft;
+			if (!draft) {
+				ctx.ui.notify("No saved-field choice to reopen. Use /kyz-add to pick one.", "info");
+				return;
+			}
+			const owner = session;
+			const token = { name: "", controller: new AbortController() };
+			pending = token;
+			const scope = new CredentialScope(lifetime.signal, token.controller, ctx.signal, () => owner === session, SCOPE_WINDOW_CAP);
+			scope.local(localOwner);
+			try {
+				const ports: Pick<SavedPorts, "signal" | "check" | "vault" | "ask" | "name" | "onName"> = {
+					signal: scope.signal,
+					check: scope.check,
+					vault: () =>
+						vaults.picker({ cwd: ctx.cwd, owner: scope.custody(localOwner), lifetime: lifetime.signal, request: scope.signal }),
+					ask: async (prompt) => {
+						const bounded = { ...prompt, timeoutMs: Math.min(scope.remaining(), PROMPT_TIMEOUT_CAP) };
+						return await presentPrivateUi(pi.events, {
+							prompt: bounded,
+							signal: scope.signal,
+							onOwner: scope.bind,
+							local: (signal) => presentLocal(ctx, bounded, signal),
+						});
+					},
+					name: (suggestion) => askVariableName(ctx, suggestion, scope.signal, () => scope.remaining()),
+					onName: (name) => {
+						scope.check();
+						token.name = name;
+					},
+				};
+				await unlockVault(ports, {
+					kind: "secret",
+					title: "Unlock your kyz vault",
+					message: `Enter your vault password to finish adding from ${fieldLabel(draft.selection)}. The value is released only after you approve; names are never values.`,
+					maxBytes: 16_384,
+					timeoutMs: 120_000,
+				});
+				const result = await approveSavedSelection(ports, draft);
+				scope.check();
+				const receipt = owner.grant(result.request, result.value);
+				savedDraft = undefined;
+				ctx.ui.notify(
+					`${receipt.name} added ${result.request.ttl_seconds === undefined ? "for this session" : `for ${result.request.ttl_seconds} seconds`}. Values stay out of chat.`,
+					"info"
+				);
+			} catch (error) {
+				vaults.closePicker();
+				const failure = pickerFailureMessage(error);
+				if (error instanceof FlowStopped && (error.status === "conflict" || error.status === "missing")) savedDraft = undefined;
+				ctx.ui.notify(failure.message, failure.type);
+			} finally {
+				scope.close();
+				if (pending === token) pending = undefined;
+			}
+		},
+	});
 	pi.registerCommand("kyz-set", {
-		description: "Set a secret securely: /kyz-set service/key (value is prompted, never passed as command arg)",
+		description: "Provide a session credential outside chat: /kyz-set ENV_NAME (no value argument)",
 		handler: async (args, ctx) => {
-			if (!args) {
-				ctx.ui.notify("Usage: /kyz-set service/key", "error");
-				return;
-			}
-
-			const ref_ = args.trim();
-			let value: string | undefined;
-
-			const slashIdx = ref_.indexOf("/");
-			if (slashIdx === -1) {
-				ctx.ui.notify("Invalid reference. Use service/key format.", "error");
-				return;
-			}
-
-			const service = ref_.slice(0, slashIdx);
-			const key = ref_.slice(slashIdx + 1);
-
-			value = (await ctx.ui.input(`Value for ${ref_} (sensitive):`)) ?? undefined;
-			if (!value) {
-				if (!value) {
-					ctx.ui.notify("Cancelled", "info");
-					return;
-				}
-			}
-
-			if (kyzSetSecret(service, key, value)) {
-				invalidateCache();
-				ctx.ui.notify(`Secret ${ref_} saved`, "info");
-			} else {
-				ctx.ui.notify(`Failed to set secret ${ref_}`, "error");
-			}
+			const receipt = await request({ name: args.trim(), reason: "Human-provided task credential" }, ctx, ctx.signal, false);
+			ctx.ui.notify(`Credential request: ${receipt.status}`, "info");
 		},
 	});
-
-	// -----------------------------------------------------------------------
-	// /kyz-set-fields command — set multi-field secret entries
-	// -----------------------------------------------------------------------
-	pi.registerCommand("kyz-set-fields", {
-		description: "Set multi-field secret entry: /kyz-set-fields service/key",
+	pi.registerCommand("kyz-forget", {
+		description: "Stop future injection: /kyz-forget ENV_NAME or /kyz-forget all; cannot recall child plaintext",
 		handler: async (args, ctx) => {
-			if (!args) {
-				ctx.ui.notify("Usage: /kyz-set-fields service/key", "error");
+			const name = args.trim();
+			if (!name) {
+				ctx.ui.notify("Usage: /kyz-forget ENV_NAME|all", "info");
 				return;
 			}
-			const ref_ = args.trim();
-			const slashIdx = ref_.indexOf("/");
-			if (slashIdx === -1) {
-				ctx.ui.notify("Invalid reference. Use service/key format.", "error");
-				return;
-			}
-			const service = ref_.slice(0, slashIdx);
-			const key = ref_.slice(slashIdx + 1);
-			const fieldsRaw = (await ctx.ui.input("Field names (comma separated, e.g. username,password,api_key):")) ?? "";
-			const fieldNames = fieldsRaw
-				.split(",")
-				.map((s) => s.trim())
-				.filter(Boolean);
-			if (fieldNames.length === 0) {
-				ctx.ui.notify("No fields provided", "error");
-				return;
-			}
-			const fields: Record<string, string> = {};
-			for (const name of fieldNames) {
-				const val = (await ctx.ui.input(`Value for ${name} (sensitive):`)) ?? "";
-				if (!val) {
-					ctx.ui.notify(`Cancelled while capturing field ${name}`, "info");
-					return;
-				}
-				fields[name] = val;
-			}
-			if (kyzSetSecretFields(service, key, fields)) {
-				invalidateCache();
-				ctx.ui.notify(`Secret ${ref_} saved with ${fieldNames.length} field(s)`, "info");
-			} else {
-				ctx.ui.notify(`Failed to set secret ${ref_}`, "error");
-			}
-		},
-	});
-
-	// -----------------------------------------------------------------------
-	// /kyz-run command — execute command via kyz exec wrapper
-	// -----------------------------------------------------------------------
-	pi.registerCommand("kyz-run", {
-		description: "Run a command with kyz-managed secret injection: /kyz-run <bash command>",
-		handler: async (args, ctx) => {
-			const cmd = args?.trim();
-			if (!cmd) {
-				ctx.ui.notify("Usage: /kyz-run <bash command>", "error");
-				return;
-			}
-			const result = kyzExecWithSecrets(cmd);
-			if (result.ok) {
-				ctx.ui.notify(result.output || "Command completed", "info");
-			} else {
-				ctx.ui.notify(result.output || "kyz-run failed", "error");
-			}
-		},
-	});
-
-	// -----------------------------------------------------------------------
-	// /kyz-scope command — limit injected secrets by tag
-	// -----------------------------------------------------------------------
-	pi.registerCommand("kyz-scope", {
-		description: "Set tag scope for secret injection: /kyz-scope tag:aws tag:db (or 'clear' to remove scope)",
-		handler: async (args, ctx) => {
-			if (!args || args.trim() === "clear") {
-				activeTagScope = [];
-				invalidateCache();
-				ctx.ui.notify("Tag scope cleared — all secrets will be injected.", "info");
-				return;
-			}
-
-			const tags = args
-				.split(/\s+/)
-				.map((t) => t.replace(/^tag:/, "").trim())
-				.filter(Boolean);
-
-			if (tags.length === 0) {
-				ctx.ui.notify("Usage: /kyz-scope tag:aws tag:db  (or 'clear')", "error");
-				return;
-			}
-
-			activeTagScope = tags;
-			invalidateCache();
-			ctx.ui.notify(`Secret scope set to tags: ${tags.join(", ")}`, "info");
-		},
-	});
-
-	// -----------------------------------------------------------------------
-	// /kyz-reload command — force cache refresh
-	// -----------------------------------------------------------------------
-	pi.registerCommand("kyz-reload", {
-		description: "Force reload of kyz secret cache",
-		handler: async (_args, ctx) => {
-			invalidateCache();
-			const { entries } = loadSecrets();
-			ctx.ui.notify(`Reloaded ${entries.length} secret(s) from kyz vault.`, "info");
+			forget(name);
+			ctx.ui.notify("Future injection stopped. Already-started commands and received plaintext are unaffected.", "info");
 		},
 	});
 }

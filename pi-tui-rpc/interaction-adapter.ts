@@ -19,10 +19,12 @@ import {
 	type InteractionResult,
 	PROVISIONAL_CAPABILITIES,
 	type PermissionAnswer,
+	type PolicyApplyOperation,
 } from "../runtime-interactions/interaction-port.js";
 import type { RuntimeCommandCatalog } from "../runtime-interactions/protocol/runtime-interactions/v1/RuntimeCommandCatalog.js";
 import type { RuntimeCommandReceipt } from "../runtime-interactions/protocol/runtime-interactions/v1/RuntimeCommandReceipt.js";
 import type { RuntimeErrorSnapshot } from "../runtime-interactions/protocol/runtime-interactions/v1/RuntimeErrorSnapshot.js";
+import type { RuntimePermissionPolicy } from "../runtime-interactions/protocol/runtime-interactions/v1/RuntimePermissionPolicy.js";
 import type { RuntimePermissionPresentation } from "../runtime-interactions/protocol/runtime-interactions/v1/RuntimePermissionPresentation.js";
 import type { RuntimeQueueSnapshot } from "../runtime-interactions/protocol/runtime-interactions/v1/RuntimeQueueSnapshot.js";
 import type { RuntimeRejectCode } from "../runtime-interactions/protocol/runtime-interactions/v1/RuntimeRejectCode.js";
@@ -87,8 +89,6 @@ export class InteractionAdapter {
 			// Without a port the default already names the concrete blocker; do not
 			// weaken an SDK gap into a generic configuration message.
 			if (!this.portPresent(base.family)) return { ...base };
-			if (base.family === "permission_config")
-				return { family: base.family, state: "unavailable", reason: "unsupported_operation" };
 			return { family: base.family, state: "available" };
 		});
 	}
@@ -98,6 +98,7 @@ export class InteractionAdapter {
 		if (family === "queue") return Boolean(this.ports.queue);
 		if (family === "permissions") return Boolean(this.ports.permissions);
 		if (family === "errors") return Boolean(this.ports.errors);
+		if (family === "permission_config") return Boolean(this.ports.policy) && this.ports.policy?.available?.() !== false;
 		return false;
 	}
 
@@ -185,6 +186,35 @@ export class InteractionAdapter {
 			const snapshot = await port.snapshot(afterEventId);
 			if (!validErrors(snapshot)) return this.rejected("engine_failure");
 			return { kind: "ok", value: snapshot };
+		} catch {
+			return this.rejected("engine_failure");
+		}
+	}
+
+	/** The subagent policy as its owner reports it (owner 2026-12-07 Subagents panel). */
+	async policyRead(): Promise<InteractionResult<RuntimePermissionPolicy>> {
+		const port = this.ports.policy;
+		if (!port || port.available?.() === false) return this.unavailable("permission_config", "unsupported_operation");
+		try {
+			const policy = await port.read();
+			if (!validateCanonicalPiece("RuntimePermissionPolicy", policy)) return this.rejected("engine_failure");
+			return { kind: "ok", value: policy };
+		} catch {
+			return this.rejected("engine_failure");
+		}
+	}
+
+	/** A revisioned write; the owner decides, asks for widening and reports the result. */
+	async policyApply(operation: PolicyApplyOperation): Promise<InteractionResult<RuntimePermissionPolicy>> {
+		const port = this.ports.policy;
+		if (!port || port.available?.() === false) return this.unavailable("permission_config", "unsupported_operation");
+		if (!Array.isArray(operation.changes) || operation.changes.length === 0 || operation.changes.length > 16)
+			return this.rejected("invalid_request");
+		try {
+			const result = await port.apply(operation);
+			if (result.kind === "rejected") return this.rejected(result.code);
+			if (!validateCanonicalPiece("RuntimePermissionPolicy", result.policy)) return this.rejected("engine_failure");
+			return { kind: "ok", value: result.policy };
 		} catch {
 			return this.rejected("engine_failure");
 		}

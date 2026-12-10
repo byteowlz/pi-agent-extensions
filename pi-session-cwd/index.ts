@@ -358,7 +358,7 @@ export default function piSessionCwd(pi: ExtensionAPI): void {
 						cached = undefined;
 					},
 					handleInput: (data: string) => {
-						if (matchesKey(data, Key.enter) || matchesKey(data, Key.escape) || matchesKey(data, Key.q)) close();
+						if (matchesKey(data, Key.enter) || matchesKey(data, Key.escape) || matchesKey(data, "q")) close();
 						tui.requestRender();
 					},
 				};

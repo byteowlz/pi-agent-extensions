@@ -1,0 +1,90 @@
+#!/usr/bin/env expect
+# Synthetic native Pi TUI proof; no provider request or personal configuration.
+log_user 0
+set timeout 30
+set binary [file normalize [lindex $argv 0]]
+set extension [file normalize [file join [file dirname [info script]] index.ts]]
+set root [exec mktemp -d]
+set trace [file join $root terminal.ansi]
+set secret "native-synthetic-only-token-582930"
+file mkdir $root/agent
+set model [open $root/agent/models.json w]
+puts $model {{"providers":{"fixture":{"baseUrl":"http://127.0.0.1:1/v1","apiKey":"synthetic-not-a-credential","api":"openai-completions","models":[{"id":"fixture","name":"fixture","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":32000,"maxTokens":1000}]}}}}
+close $model
+proc await {pattern} {
+    global secret
+    expect {
+        -re $pattern { return }
+        timeout {
+            set safe "<no output>"
+            if {[info exists expect_out(buffer)]} { set safe [string map [list $secret {[REDACTED]}] $expect_out(buffer)] }
+            regsub -all {\x1b\[[0-9;?<>]*[A-Za-z]} $safe {} safe
+            error "native Pi TUI step timed out ($pattern): [string range $safe 0 4000]"
+        }
+        eof { error "native Pi exited before expected output" }
+    }
+}
+proc scan {directory forbidden} {
+    foreach path [glob -nocomplain -directory $directory * .*] {
+        if {[file tail $path] in {. ..}} { continue }
+        if {[file type $path] eq "link"} { error "unexpected symlink in isolated fixture" }
+        if {[file isdirectory $path]} { scan $path $forbidden; continue }
+        set handle [open $path rb]
+        set bytes [read $handle]
+        close $handle
+        if {[string first $forbidden $bytes] >= 0} { error "secret leaked into isolated native artifacts" }
+    }
+}
+set failed [catch {
+    log_file -a -noappend $trace
+    cd $root
+    spawn -noecho env -i PATH=$env(PATH) HOME=$root USER=fixture USERPROFILE=$root XDG_CONFIG_HOME=$root/config XDG_DATA_HOME=$root/data XDG_STATE_HOME=$root/state PI_CODING_AGENT_DIR=$root/agent TERM=xterm-256color LANG=en_US.UTF-8 $binary --provider fixture --model fixture --no-approve --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --session-dir $root/sessions -e $extension
+    await {fixture}
+    after 500
+    send -- "/kyz-set FIXTURE_API_KEY"
+    after 200
+    send -- "\r"
+    await {Use without saving}
+    send -- "\x1b\[B"
+    after 30
+    send -- "\x1b\[B\r"
+    await {Enter FIXTURE_API_KEY}
+    send -- "$secret\r"
+    await {Credential request: granted}
+    send -- "/kyz\r"
+    await {FIXTURE_API_KEY for this session}
+    send -- "!test -n \"\$FIXTURE_API_KEY\" && printf '%s' \"\$FIXTURE_API_KEY\"\r"
+    await {\[REDACTED\]}
+    send -- "/kyz-forget all\r"
+    await {Future injection stopped}
+    send -- "!test -z \"\$FIXTURE_API_KEY\" && printf 'credential absent'\r"
+    await {credential absent}
+    after 200
+    send -- "\x04"
+    expect eof
+    set result [wait]
+    if {[lindex $result 3] != 0} { error "native Pi failed" }
+    log_file
+    set handle [open $trace rb]
+    set output [read $handle]
+    close $handle
+    if {[string first $secret $output] >= 0} { error "secret leaked into native terminal output" }
+    scan $root $secret
+    if {[info exists env(PI_KYZ_EVIDENCE_DIR)]} {
+        file mkdir $env(PI_KYZ_EVIDENCE_DIR)
+        file copy -force $trace [file join $env(PI_KYZ_EVIDENCE_DIR) terminal.ansi]
+    }
+    puts "PASS: native Pi masked entry, session shell release, pre-display redaction, forget, terminal/history canary scan; no model/provider call"
+} message]
+catch {log_file}
+if {$failed && [file exists $trace]} {
+    set handle [open $trace rb]
+    set safe [string map [list $secret {[REDACTED]}] [read $handle]]
+    close $handle
+    regsub -all {\x1b\[[0-9;?<>]*[A-Za-z]} $safe {} safe
+    puts stderr [string range $safe 0 5000]
+}
+catch {close}
+catch {wait}
+file delete -force $root
+if {$failed} { puts stderr "FAIL: $message"; exit 1 }

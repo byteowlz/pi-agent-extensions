@@ -12,9 +12,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import extension from ${JSON.stringify(resolve("pi-session-tools/index.ts"))};
 import {collectContributions} from ${JSON.stringify(resolve("pi-introspection/contributions.ts"))};
+import {writeClaim} from ${JSON.stringify(resolve("pi-session-tools/captain.ts"))};
 const handlers=new Map(), commands=new Map(), listeners=new Map(), messages=[];
 const pi={
- on:(name,handler)=>handlers.set(name,handler),
+ on:(name,handler)=>{const previous=handlers.get(name);handlers.set(name,async(...args)=>{await previous?.(...args);return handler(...args)});},
  registerCommand:(name,command)=>commands.set(name,command.handler),
  registerTool:()=>{}, registerShortcut:()=>{},
  sendMessage:(message,options)=>messages.push({message,options}),
@@ -36,6 +37,12 @@ await handlers.get('session_start')({},ctx);
 const snapshot=async()=> (await collectContributions(pi,id))[0].details;
 assert.deepEqual((await snapshot()).availableSubagentModels,['local/m1']);
 assert.equal((await snapshot()).spawnEnabled,false);
+assert.equal((await snapshot()).captainClaimed,false);
+writeClaim({version:1,project:ctx.cwd,sessionId:id,at:new Date().toISOString()},process.env.PI_CODING_AGENT_DIR);
+const claimed=await snapshot();
+assert.equal(claimed.captainClaimed,true);
+assert.equal(claimed.captainSelf,true);
+assert.equal(claimed.captainSessionId,id);
 const readsBeforeCheck=registryReads;
 registry.push({provider:'unrelated',id:'refresh',name:'Refresh'});
 assert.equal(await handlers.get('before_agent_start')({},ctx),undefined,'Registry refresh is not a settings change');

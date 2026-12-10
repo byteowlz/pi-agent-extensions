@@ -30,7 +30,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 // ── Config ───────────────────────────────────────────────────────────
 
 export interface EditAgentConfig {
-	/** Message sent to trigger the continuation turn after an edit. */
+	/** Extension text that starts a continuation turn, without narrating the edit. */
 	continuePrompt: string;
 	/** What happens when you press Esc on the "what next?" prompt. */
 	defaultAction: "continue" | "editOnly";
@@ -44,7 +44,7 @@ export interface EditAgentConfig {
 export const CONTINUE_MESSAGE_TYPE = "pi-edit-agent:continue";
 
 const DEFAULTS: EditAgentConfig = {
-	continuePrompt: "I edited your previous message. Continue from there.",
+	continuePrompt: "Continue.",
 	defaultAction: "continue",
 	hideContinuePrompt: true,
 };
@@ -232,30 +232,26 @@ export default function (pi: ExtensionAPI) {
 }
 
 /**
- * Start the continuation turn. Hidden by default: the prompt stays in LLM
- * context but is not rendered as a user turn in the transcript.
+ * Start an extension-origin continuation, never a fabricated human edit notice.
+ * Display controls rendering only; the neutral prompt still enters model context.
  */
 export async function sendContinuation(
-	sctx: { sendMessage: (...args: never[]) => Promise<void>; sendUserMessage: (...args: never[]) => Promise<void> },
+	sctx: { sendMessage: (...args: Parameters<ExtensionAPI["sendMessage"]>) => Promise<void> },
 	config: EditAgentConfig
 ): Promise<void> {
-	if (config.hideContinuePrompt) {
-		await (
-			sctx.sendMessage as unknown as (
-				message: { customType: string; content: { type: "text"; text: string }[]; display: boolean },
-				options: { triggerTurn: boolean }
-			) => Promise<void>
-		)(
-			{
-				customType: CONTINUE_MESSAGE_TYPE,
-				content: [{ type: "text", text: config.continuePrompt }],
-				display: false,
-			},
-			{ triggerTurn: true }
-		);
-		return;
-	}
-	await (sctx.sendUserMessage as unknown as (content: string) => Promise<void>)(config.continuePrompt);
+	// Migrate the old shipped/example value in memory; never rewrite operator config.
+	const prompt =
+		config.continuePrompt.trim() === "I edited your previous message. Continue from there."
+			? DEFAULTS.continuePrompt
+			: config.continuePrompt;
+	await sctx.sendMessage(
+		{
+			customType: CONTINUE_MESSAGE_TYPE,
+			content: [{ type: "text", text: prompt }],
+			display: !config.hideContinuePrompt,
+		},
+		{ triggerTurn: true }
+	);
 }
 
 /** Apply the edit, refresh the live view, and optionally continue the agent. */

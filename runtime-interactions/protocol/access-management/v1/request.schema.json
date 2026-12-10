@@ -1,0 +1,266 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AccessRequest",
+  "description": "Only opaque inventory identities are accepted, never caller-provided key paths.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "area",
+        "kind"
+      ],
+      "properties": {
+        "area": {
+          "$ref": "#/definitions/AccessArea"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "snapshot"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "expected",
+        "key_ids",
+        "kind",
+        "ttl_seconds"
+      ],
+      "properties": {
+        "expected": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "key_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeId"
+          }
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "keys_load"
+          ]
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "expected",
+        "key_ids",
+        "kind"
+      ],
+      "properties": {
+        "expected": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "key_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeId"
+          }
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "keys_unload"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "expected",
+        "kind",
+        "ttl_seconds",
+        "turns"
+      ],
+      "properties": {
+        "expected": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "sudo_policy"
+          ]
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "turns": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "expected",
+        "kind",
+        "scope_ids"
+      ],
+      "properties": {
+        "expected": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "sudo_forget"
+          ]
+        },
+        "scope_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeId"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "description": "The controller asks, unprompted by the agent, to cache the sudo password for the source's own machine under this policy. The password never travels on this wire: the source collects it in its own protected entry, checks it, and caches nothing on failure. While cached, the agent's sudo there runs unasked.",
+      "type": "object",
+      "required": [
+        "expected",
+        "kind",
+        "ttl_seconds",
+        "turns"
+      ],
+      "properties": {
+        "expected": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "sudo_grant"
+          ]
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "turns": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "description": "Ask the source to run its own protected credential flow for one environment name. The value never travels on this wire; `None` lasts the Session.",
+      "type": "object",
+      "required": [
+        "expected",
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "expected": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "credentials_provide"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "ttl_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "description": "Stop future injection of exactly these grants. Cannot recall disclosed values.",
+      "type": "object",
+      "required": [
+        "credential_ids",
+        "expected",
+        "kind"
+      ],
+      "properties": {
+        "credential_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeId"
+          }
+        },
+        "expected": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "credentials_forget"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  ],
+  "definitions": {
+    "AccessArea": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "machines",
+            "sudo"
+          ]
+        },
+        {
+          "description": "SSH-agent identities. Clients present these with Machines (owner 2026-11-22).",
+          "type": "string",
+          "enum": [
+            "keys"
+          ]
+        },
+        {
+          "description": "Task credentials released to this Session (kyz). Clients present these as Keys.",
+          "type": "string",
+          "enum": [
+            "credentials"
+          ]
+        }
+      ]
+    },
+    "RuntimeId": {
+      "description": "Opaque source-issued identity. Names, timestamps and visible order are not IDs.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    }
+  }
+}

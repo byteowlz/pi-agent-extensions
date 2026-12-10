@@ -11,6 +11,7 @@
 			"node_modules",
 			"**/node_modules",
 			"archive",
+			"target",
 			"*.json",
 			"*.md",
 			"pi-history-search/worker-runtime.mjs",

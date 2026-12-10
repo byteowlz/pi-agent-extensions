@@ -201,3 +201,9 @@ tab when content arrives, and starting a session to hold a slot in the first
 place. Delivery itself never touches herdr.
 
 Connection health is checked every three seconds. A missing route is restored only to its owning listener; a route held by another session is never replaced. The status shows `(offline)` when unreachable. After updating this extension, run `/reload` in existing sessions to load the fix.
+
+### Disconnected sessions
+
+After connecting once with this version, the server keeps a private mailbox for the slot. Up to 50 text/link/file shares can wait on disk while Pi is disconnected or compacting. Files are copied into the existing incoming directory before acceptance. Resume the original session to deliver pending shares in FIFO order; a fork or a different session claiming that slot cannot consume them. `/xlatch off` disables automatic reconnection, so reconnect explicitly to drain its mailbox.
+
+Mailbox acceptance means safely queued on the server, not that Pi has processed the content. Session journal receipts suppress ordinary replay; a crash precisely between Pi accepting a message and recording its receipt can still cause redelivery. Upgrade/reload requires approving and granting the new adapter revision. Offline queueing requires the xlatch server itself to be reachable; otherwise the phone retains the share in Outbox.

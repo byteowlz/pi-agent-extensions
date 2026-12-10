@@ -6,8 +6,8 @@
   "properties": {
     "continuePrompt": {
       "type": "string",
-      "description": "Message sent to trigger the continuation turn after editing an assistant message (hidden by default).",
-      "default": "I edited your previous message. Continue from there."
+      "description": "Extension-owned text that triggers continuation (hidden by default). The default does not announce the edit. The old shipped edit notice is normalized to Continue. in memory.",
+      "default": "Continue."
     },
     "defaultAction": {
       "type": "string",
@@ -21,7 +21,7 @@
     "hideContinuePrompt": {
       "type": "boolean",
       "default": true,
-      "description": "Send the continuation prompt as a hidden custom message: it stays in LLM context but is not rendered as a user turn in the transcript. Set false for the old visible behaviour."
+      "description": "Hide the extension continuation from the transcript. False displays the same extension message, never a fabricated human turn. Display controls UI visibility, not model context."
     }
   }
 }

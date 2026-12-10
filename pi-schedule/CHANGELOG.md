@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.1
+
+- Deny sleep when policy or approval cannot be verified. Treat unreadable or malformed sleep policy as disabled rather than allowing a fallback. Recheck the session and policy after approval.
+
+## 0.7.0
+
+- Add `/lazy` to repeat a user-supplied prompt with a refreshed countdown
+  until a duration or today's local time expires. Start immediately when idle;
+  otherwise use Pi's native completion boundary. Status and stop are available.
+- Phrase follow-ups as extension-owned custom messages. End on new human input,
+  abort/error, tool termination, session/branch change, reload, or the 100-prompt
+  cap. Do not start a background scheduler or restore active plans on resume.
+
+## 0.6.1
+
+- Expose a read-only pending query on recovery handles; stale/cancelled handles are not evidence that a timer remains armed.
+
+## 0.6.0
+
+- Add guarded error-recovery requests over the in-process event bus, using the existing sleep store/timers and off/ask/allow policy, bounds, caps and headless rules. Automatic recovery treats malformed policy as disabled and rechecks after approval and before firing.
+- Recovery wakes carry an owner token and require the original live guard. Reload/session resume discards them instead of replaying stale recovery; ordinary sleeps retain their existing resume behavior.
+- Owner cancellation cannot disarm a normal wake that reused its ID. Session start disarms old timers before rearming the selected session.
+
 ## 0.5.0
 
 - **Sleep timing is visible everywhere it matters**: the tool result records

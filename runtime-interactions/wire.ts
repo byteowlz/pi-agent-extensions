@@ -79,6 +79,7 @@ export type CanonicalSchemaName =
 	| "RuntimePermissionPresentation"
 	| "RuntimePermissionSnapshot"
 	| "RuntimePermissionReceipt"
+	| "RuntimePermissionPolicy"
 	| "RuntimeBinding";
 
 interface Schemas {
@@ -125,6 +126,7 @@ function compiled(): Schemas {
 		"RuntimePermissionPresentation",
 		"RuntimePermissionSnapshot",
 		"RuntimePermissionReceipt",
+		"RuntimePermissionPolicy",
 		"RuntimeBinding",
 	];
 	const pieces = {} as Record<CanonicalSchemaName, ValidateFunction>;

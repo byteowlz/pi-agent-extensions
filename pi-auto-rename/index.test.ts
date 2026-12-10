@@ -328,6 +328,122 @@ describe("Pi 1.0 auto-rename registry authentication", () => {
 	}
 });
 
+describe("pi-auto-rename shared-workspace sender metadata", () => {
+	function fixture(query: string, blocks = false) {
+		const api = buildMockExtensionAPI();
+		autoRename(api.pi);
+		const base = buildMockCtx(tmpCwd(), "synthetic-session", {
+			enabled: true,
+			prompt: "{{query}}",
+			readableIdSuffix: false,
+			maxQueryLength: 100,
+		});
+		const model = { provider: "fixture", id: "fixture", api: "openai-completions" };
+		const complete = mock(async (_model: unknown, _context: { messages: Array<{ content: Array<{ text: string }> }> }) => ({
+			content: [{ type: "text", text: "Workspace Apps" }],
+		}));
+		const content = blocks
+			? [
+					{ type: "text", text: query },
+					{ type: "image", data: "synthetic" },
+				]
+			: query;
+		const ctx = {
+			...base,
+			model,
+			sessionManager: { ...base.sessionManager, getBranch: () => [{ type: "message", message: { role: "user", content } }] },
+			modelRegistry: {
+				...base.modelRegistry,
+				getAll: () => [model],
+				getApiKeyAndHeaders: async () => ({ ok: true, headers: { Authorization: "synthetic" } }),
+				complete,
+			},
+		} as unknown as ExtensionContext;
+		return { ...api, ctx, complete, content };
+	}
+
+	for (const [query, expected] of [
+		["@sender: Alice\nExplain Oqto apps", "Explain Oqto apps"],
+		["@sender: Zoë Müller\r\nErkläre Oqto Apps", "Erkläre Oqto Apps"],
+		[`@sender: ${"A".repeat(200)}\nExplain Oqto apps`, "Explain Oqto apps"],
+		["Explain @sender: Alice tags\nKeep this example", "Explain @sender: Alice tags\nKeep this example"],
+		["Sender Alice asks about Oqto apps", "Sender Alice asks about Oqto apps"],
+		["[Alice] Explain Oqto apps", "[Alice] Explain Oqto apps"],
+		["@sender: \nExplain Oqto apps", "@sender: \nExplain Oqto apps"],
+		["@sender: Alice\n@sender: Bob\nExplain this literal header", "@sender: Bob\nExplain this literal header"],
+	]) {
+		test(`registry regeneration keeps only actual message text: ${JSON.stringify(query.slice(0, 40))}`, async () => {
+			const f = fixture(query);
+			await f.runCommand("regen", f.ctx);
+			expect(f.complete).toHaveBeenCalledTimes(1);
+			expect(f.complete.mock.calls[0][1].messages[0].content[0].text).toBe(expected);
+			expect(f.content).toBe(query);
+		});
+	}
+
+	for (const trigger of ["before_agent_start", "agent_end"]) {
+		test(`${trigger} strips sender metadata without changing the source prompt/text blocks`, async () => {
+			const query = "@sender: Alice\nExplain Oqto apps";
+			const f = fixture(query, true);
+			const event = { prompt: query };
+			if (trigger === "before_agent_start") await f.fireBeforeAgentStart(event, f.ctx);
+			else await f.fireAgentEnd({}, f.ctx);
+			await Bun.sleep(0);
+			expect(f.complete).toHaveBeenCalledTimes(1);
+			expect(f.complete.mock.calls[0][1].messages[0].content[0].text).toBe("Explain Oqto apps");
+			expect(event.prompt).toBe(query);
+			expect(f.content).toEqual([
+				{ type: "text", text: query },
+				{ type: "image", data: "synthetic" },
+			]);
+		});
+	}
+
+	for (const endpointOk of [true, false]) {
+		test(`endpoint input is sender-free, including registry fallback (success=${endpointOk})`, async () => {
+			const f = fixture("@sender: Alice\nExplain Oqto apps");
+			writeConfig(f.ctx.cwd, {
+				prompt: "{{query}}",
+				endpoint: { url: "https://rename.invalid/v1/chat/completions", model: "fixture" },
+			});
+			const original = globalThis.fetch;
+			const fetch = mock(async (_url: unknown, _init?: RequestInit) => {
+				return new Response(JSON.stringify({ choices: [{ message: { content: "Workspace Apps" } }] }), {
+					status: endpointOk ? 200 : 503,
+				});
+			});
+			globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
+			try {
+				await f.runCommand("regen", f.ctx);
+				expect(fetch).toHaveBeenCalledTimes(1);
+				expect(JSON.parse(String(fetch.mock.calls[0][1]?.body)).messages[0].content).toBe("Explain Oqto apps");
+				expect(f.complete).toHaveBeenCalledTimes(endpointOk ? 0 : 1);
+				if (!endpointOk) expect(f.complete.mock.calls[0][1].messages[0].content[0].text).toBe("Explain Oqto apps");
+			} finally {
+				globalThis.fetch = original;
+			}
+		});
+	}
+
+	test("deterministic fallback also names the message topic rather than its sender", async () => {
+		const api = buildMockExtensionAPI();
+		autoRename(api.pi);
+		const ctx = buildMockCtx(tmpCwd(), "synthetic-session", { readableIdSuffix: false, fallbackDeterministic: "words" });
+		await api.fireBeforeAgentStart({ prompt: "@sender: Alice\nExplain Oqto apps" }, ctx);
+		await Bun.sleep(0);
+		expect(api.getSessionName()).toBe("Explain Oqto Apps");
+	});
+
+	for (const query of ["@sender: Alice", "@sender: Alice\r\n"]) {
+		test(`metadata without a message never reaches the naming model: ${JSON.stringify(query)}`, async () => {
+			const f = fixture(query);
+			await f.runCommand("regen", f.ctx);
+			expect(f.complete).not.toHaveBeenCalled();
+			expect(f.getSessionName()).toBe("");
+		});
+	}
+});
+
 describe("pi-auto-rename fork readable-id regeneration", () => {
 	test("regenerates the readable id from the new session id on fork", async () => {
 		const { pi, fireSessionStart, getSessionName } = buildMockExtensionAPI();

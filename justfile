@@ -393,7 +393,7 @@ pre-commit:
         echo "pre-commit: nothing staged"
         exit 0
     fi
-    if ! printf '%s\n' "$staged" | grep -Eq '^(runtime-interactions/(protocol/runtime-interactions/|wire\.ts|interaction-(port|runtime|terminal|coverage)\.ts|mod\.ts|contract-check\.test\.ts)|pi-tui-rpc/(interaction-(adapter|source|continuity)\.ts|pi-command-engine\.ts|dispatch\.ts|hub\.ts|index\.ts)|scripts/verify-runtime-interactions\.ts|justfile|\.githooks/)'; then
+    if ! printf '%s\n' "$staged" | grep -Eq '^(runtime-interactions/(protocol/runtime-interactions/|wire\.ts|interaction-(port|runtime|terminal|coverage)\.ts|mod\.ts|contract-check\.test\.ts)|pi-tui-rpc/(interaction-(adapter|source|continuity)\.ts|pi-command-engine\.ts|dispatch\.ts|hub\.ts|index\.ts)|pi-tui-rpc/(session-announce\.ts|session-announce-fixtures\.test\.ts|protocol/session-announce/)|scripts/verify-runtime-interactions\.ts|justfile|\.githooks/)'; then
         echo "pre-commit: no contract-relevant staged files; skipping contract check"
         exit 0
     fi
@@ -409,6 +409,61 @@ setup-hooks:
 # Contract gate plus repo-wide typecheck
 check-all: check
     bun run typecheck
+
+# EAVS native codecs, routing and generation-failure regressions (no live model calls)
+test-eavs:
+    node --import jiti/register --test pi-eavs/*.test.ts
+
+# Scoped EAVS lint and strict production/regression types
+check-eavs:
+    ./node_modules/.bin/biome check pi-eavs
+    ./node_modules/.bin/tsc --noEmit --strict --skipLibCheck --target ES2022 --module NodeNext --moduleResolution NodeNext pi-eavs/index.ts pi-eavs/generation-failure.test.ts
+
+# Provider recovery, private corpus and guarded scheduler contracts (no live model calls)
+test-error-recovery:
+    bun test pi-error-recovery/ pi-schedule/
+
+# Explicit private census/export/review/evaluation tooling; never run by the extension
+error-corpus *ARGS:
+    bun "{{ SRC_DIR }}/pi-error-recovery/dataset.ts" {{ ARGS }}
+
+# Handoff request, replacement-context and synthetic Herdr launch contracts (no model calls)
+test-edit-agent:
+    bun test pi-edit-agent/
+
+test-privacy:
+    bun test pi-private/ pi-history-search/
+
+# Qualify the exact standalone source archived by release packaging.
+test-history-release REF="HEAD":
+    bun scripts/sync-history-worker.mjs --check
+    bash scripts/check-history-search-release.sh '{{REF}}'
+
+test-handoff:
+    bun test pi-session-tools/handoff*.test.ts
+
+# Host-neutral protected-entry semantics/producers; no live root, vault or Session.
+test-protected-prompts:
+    bun test ./runtime-interactions/protected-contract.test.ts ./runtime-interactions/protected-prompts.test.ts ./runtime-interactions/private-ui-flow.test.ts ./pi-tui-rpc/private-ui.test.ts ./pi-ssh-key/ ./pi-sudo/ ./pi-kyz/
+
+check-protected-prompts: test-protected-prompts
+    ./node_modules/.bin/tsc --project runtime-interactions/tsconfig.protected-prompts.json
+    bun build runtime-interactions/protected-prompts.ts --target browser --outdir target/protected-prompts-browser
+
+# Canonical native management metadata and exact source-owned mutations; synthetic agents only.
+test-access-management:
+    bun test ./runtime-interactions/access-management.test.ts ./pi-ssh-key/access-management.test.ts ./pi-ssh-key/access-metadata.test.ts ./pi-ssh-key/access-management.integration.test.ts ./pi-sudo/access-management.test.ts
+
+check-access-management: test-access-management
+    ./node_modules/.bin/tsc --project runtime-interactions/tsconfig.access-management.json
+
+# SSH grant UI lifetime and isolated real-agent/key lifecycle coverage
+test-ssh-key:
+    bun test pi-ssh-key/
+
+# Parent-approved SSH capability handover with isolated agents (no live credentials)
+test-ssh-inheritance:
+    bun test pi-session-tools/ssh-inheritance.test.ts pi-session-tools/backend.test.ts
 
 # Focused agent-prompt contracts (no live services or privileged commands)
 test-prompts:

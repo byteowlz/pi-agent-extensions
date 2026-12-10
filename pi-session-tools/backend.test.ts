@@ -1,5 +1,45 @@
 import { describe, expect, test } from "bun:test";
-import { type Run, openTmuxSide, resolveRoute, shellArg } from "./backend.js";
+import { type Run, openTmuxSide, resolveRoute, shellArg, subagentSshEnvArgs } from "./backend.js";
+
+describe("SSH-agent inheritance", () => {
+	test("only the caller socket and proxy policy are forwarded, not secrets or ownership", () => {
+		const socket = "/fixture/agent with spaces;$(literal).sock";
+		expect(
+			subagentSshEnvArgs({
+				SSH_AUTH_SOCK: socket,
+				SSH_AGENT_PID: "123",
+				OQTO_SSH_AGENT: "proxy",
+				OQTO_SSH_GRANT_CMD: "/fixture/grant helper",
+				PI_SSH_KEY_PASS: "never-forward",
+				UNRELATED_SECRET: "never-forward",
+			})
+		).toEqual([
+			"--env",
+			`SSH_AUTH_SOCK=${socket}`,
+			"--env",
+			"SSH_AGENT_PID=",
+			"--env",
+			"OQTO_SSH_AGENT=proxy",
+			"--env",
+			"OQTO_SSH_GRANT_CMD=/fixture/grant helper",
+		]);
+	});
+	test("absent parent authority clears unrelated daemon agent and proxy defaults", () => {
+		expect(subagentSshEnvArgs({})).toEqual([
+			"--env",
+			"SSH_AUTH_SOCK=",
+			"--env",
+			"SSH_AGENT_PID=",
+			"--env",
+			"OQTO_SSH_AGENT=",
+			"--env",
+			"OQTO_SSH_GRANT_CMD=",
+		]);
+	});
+	test("an unavailable parent socket is preserved, never replaced with another agent", () => {
+		expect(subagentSshEnvArgs({ SSH_AUTH_SOCK: "/fixture/stale.sock" })).toContain("SSH_AUTH_SOCK=/fixture/stale.sock");
+	});
+});
 
 describe("owner-aware routing", () => {
 	test("plain Pi does not discover installed multiplexers", async () => {

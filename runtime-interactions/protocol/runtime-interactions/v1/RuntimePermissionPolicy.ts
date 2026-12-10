@@ -2,6 +2,29 @@
 import type { RuntimeAllowMode } from "./RuntimeAllowMode";
 import type { RuntimeAutoDecision } from "./RuntimeAutoDecision";
 import type { RuntimeCursor } from "./RuntimeCursor";
+import type { RuntimePolicyLoadout } from "./RuntimePolicyLoadout";
+import type { RuntimePolicyValues } from "./RuntimePolicyValues";
 import type { RuntimeRevision } from "./RuntimeRevision";
+import type { RuntimeSubagent } from "./RuntimeSubagent";
 
-export type RuntimePermissionPolicy = { cursor: RuntimeCursor, allowMode: RuntimeAllowMode, autoDecision: RuntimeAutoDecision, allowedModels: Array<string>, allowedKinds: Array<string>, maxSubagents: number, confirmTimeoutMs: RuntimeRevision, };
+export type RuntimePermissionPolicy = { cursor: RuntimeCursor, allowMode: RuntimeAllowMode, autoDecision: RuntimeAutoDecision, allowedModels: Array<string>, allowedKinds: Array<string>, maxSubagents: number, confirmTimeoutMs: RuntimeRevision, 
+/**
+ * Machine-wide: whether this source may spawn subagents at all.
+ */
+spawningEnabled: boolean, 
+/**
+ * What new Sessions start with; the fields above are this Session's effective values.
+ */
+defaults: RuntimePolicyValues, 
+/**
+ * Agent kinds this source can launch; `allowed_kinds` is a subset.
+ */
+availableKinds: Array<string>, 
+/**
+ * Saved named model sets the source can apply in one step.
+ */
+loadouts: Array<RuntimePolicyLoadout>, 
+/**
+ * Subagents this Session started that are still tracked, newest first.
+ */
+subagents: Array<RuntimeSubagent>, };

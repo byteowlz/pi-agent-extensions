@@ -1,0 +1,26 @@
+# Scoped checks; the enclosing repository has independent extension gates.
+default:
+    @just --list
+
+check:
+    bun ../node_modules/@biomejs/biome/bin/biome check .
+    bun ../node_modules/@rslint/tsgo/bin/tsgo.cjs --config tsconfig.json
+    bun test .
+
+# Cargo private_helper integration-test executable seeds only an isolated encrypted fixture.
+native-picker FIXTURE PI="pi" HELPER="kyz-private-helper" BUN="bun":
+    expect native-picker.exp `command -v {{PI}}` `command -v {{HELPER}}` "{{FIXTURE}}" `command -v {{BUN}}`
+
+native PI="pi":
+    expect native-smoke.exp `command -v {{PI}}`
+
+# Explicit binary paths are metadata only. Both fixtures use isolated synthetic vaults.
+vault CLI="kyz" HELPER="kyz-private-helper":
+    test -x "$(command -v {{CLI}})" && test -x "$(command -v {{HELPER}})"
+    KYZ_TEST_CLI="$(command -v {{CLI}})" KYZ_TEST_HELPER="$(command -v {{HELPER}})" bun test ./vault.test.ts
+
+native-vault PI="pi" CLI="kyz" HELPER="kyz-private-helper" BUN="bun":
+    expect native-vault.exp `command -v {{PI}}` `command -v {{CLI}}` `command -v {{HELPER}}` `command -v {{BUN}}`
+
+native-tui-vault PI="pi" CLI="kyz" HELPER="kyz-private-helper" BUN="bun":
+    expect native-vault.exp `command -v {{PI}}` `command -v {{CLI}}` `command -v {{HELPER}}` `command -v {{BUN}}` tui

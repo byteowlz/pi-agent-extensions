@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.6
+
+- Add tested saved-session discovery and resume helpers. The prototype is not registered in the extension entry point; no new commands are exposed yet.
+- Save up to 50 shares per slot in a durable server-side mailbox while its Pi session is disconnected or compacting. Resume delivers only to the original session ID, including retained file paths; another session or fork cannot consume those shares. Reload the extension and review/grant the updated adapter revision.
+
 ## 2.0.5
 
 - Shares arriving while pi compacts its context are parked instead of lost: pi

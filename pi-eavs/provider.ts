@@ -5,11 +5,13 @@ import {
 	type Model,
 	type Provider,
 	type ProviderStreams,
+	type TranscriptContext,
 	createProvider,
 	lazyStream,
 } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import {
+	type EavsClassifier,
 	type NativeApi,
 	type Projection,
 	projectCatalog,
@@ -19,6 +21,9 @@ import {
 	serverOrigin,
 	unavailable,
 } from "./catalog.js";
+import { classifierDispatch } from "./classifier.js";
+import { adaptPayload } from "./client-contract.js";
+import { CompletionGuard } from "./completion-guard.js";
 import { HttpPolicy } from "./http-policy.js";
 import { CatalogError, type CatalogFetch, type TransportState, fetchCatalog, secureFetch } from "./transport.js";
 
@@ -54,6 +59,22 @@ const implementations: Record<NativeApi, ProviderStreams> = {
 	"anthropic-messages": anthropicMessagesApi(),
 };
 
+// The picker/transcript uses gateway-qualified IDs; native codecs compare
+// assistant provenance against the wire model before retaining tool IDs/signatures.
+function nativeContext(context: TranscriptContext, gatewayId: string, native: Model<NativeApi>): TranscriptContext {
+	return {
+		...context,
+		messages: context.messages.map((message) =>
+			message.role === "assistant" &&
+			message.provider === native.provider &&
+			message.api === native.api &&
+			message.model === gatewayId
+				? { ...message, model: native.id }
+				: message
+		),
+	};
+}
+
 function storedConnection(credential: Credential | undefined, allowHttpOrigins: readonly string[]) {
 	if (credential?.type !== "api_key" || !credential.env?.EAVS_SERVER) return;
 	try {
@@ -70,6 +91,7 @@ function storedConnection(credential: Credential | undefined, allowHttpOrigins: 
 
 export interface CatalogSummary {
 	models: number;
+	classifiers: number;
 	skipped: number;
 	unknownPricing: number;
 }
@@ -94,9 +116,9 @@ function project(origin: string, value: unknown, allowHttpOrigins: readonly stri
 /** Gateway routing headers: the catalog provider pin (overriding callers) and
  * Pi's session id, which EAVS turns into a key-scoped upstream session. */
 function gatewayHeaders(
-	options: { headers?: Record<string, string>; sessionId?: string } | undefined,
+	options: { headers?: Record<string, string | null>; sessionId?: string } | undefined,
 	gatewayProvider: string
-): Record<string, string> {
+): Record<string, string | null> {
 	return {
 		...options?.headers,
 		...(options?.sessionId ? { "x-session-affinity": options.sessionId } : {}),
@@ -122,13 +144,17 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 		const projection = project(origin, value, httpOrigins(origin));
 		options.onCatalogSummary?.({
 			models: projection.models.length,
+			classifiers: projection.classifiers.length,
 			skipped: projection.skipped,
 			unknownPricing: projection.models.filter((m) => m.eavsPricing === "unknown").length,
 		});
 		return projection;
 	};
 	let models: Model<NativeApi>[] = [];
+	let classifiers: EavsClassifier[] = [];
 	let binding: string | undefined;
+	const ownsKey = (origin: string, key: string) =>
+		binding !== undefined && connection({ type: "api_key", key, env: { EAVS_SERVER: origin } })?.binding === binding;
 	let pending: { binding: string; projection: Projection } | undefined;
 	const auth = {
 		apiKey: {
@@ -179,7 +205,7 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 					interaction.signal.throwIfAborted();
 					interaction.notify({
 						type: "progress",
-						message: "Validating scoped chat catalog metadata only; no probe or inference.",
+						message: "Validating scoped inference catalog metadata only; no probe or inference.",
 					});
 					const projection = projectMetadata(origin, await fetchMetadata(origin, key, interaction.signal));
 					interaction.signal.throwIfAborted();
@@ -189,7 +215,7 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 					pending = { binding: configured.binding, projection };
 					interaction.notify({
 						type: "info",
-						message: `Validated ${projection.models.length} chat models; skipped ${projection.skipped} incomplete models. Prices are unverified estimates, not settlement; models labeled price unknown use zero local accounting placeholders, not verified free inference. Empty scope is valid. If Pi reports credential synchronization failure next, run /eavs-refresh for a safe diagnostic; local cache publication may have failed even though validation succeeded.`,
+						message: `Validated ${projection.models.length} chat models and ${projection.classifiers.length} classifiers; skipped ${projection.skipped} incomplete models. Prices are unverified estimates, not settlement; models labeled price unknown use zero local accounting placeholders, not verified free inference. Empty scope is valid. If Pi reports credential synchronization failure next, run /eavs-refresh for a safe diagnostic; local cache publication may have failed even though validation succeeded.`,
 					});
 					return credential;
 				} catch (error) {
@@ -221,7 +247,7 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 	const guarded: Provider<NativeApi> = {
 		...delegate,
 		getModels: () => models,
-		getAllModels: () => models,
+		getAllModels: () => [...models, ...classifiers],
 		filterModels: (list, credential) => (connection(credential)?.binding === binding ? list : []),
 		filterAllModels: (list, credential) => (connection(credential)?.binding === binding ? list : []),
 		async refreshModels(context) {
@@ -232,6 +258,7 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 					persist: null,
 					update: () => {
 						models = [];
+						classifiers = [];
 						binding = undefined;
 						pending = undefined;
 					},
@@ -239,32 +266,42 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 				return;
 			}
 			try {
-				let next: Model<NativeApi>[] | undefined;
-				if (pending?.binding === c.binding) next = pending.projection.models;
+				let projection: Projection | undefined;
+				if (pending?.binding === c.binding) projection = pending.projection;
 				else if (context.allowNetwork && process.env.PI_OFFLINE === undefined)
-					next = projectMetadata(c.origin, await fetchMetadata(c.origin, c.key, context.signal)).models;
+					projection = projectMetadata(c.origin, await fetchMetadata(c.origin, c.key, context.signal));
 				else if (binding === c.binding) return;
-				else if (context.stored?.etag === c.binding)
-					next = restoreCatalog(c.origin, context.stored.models, httpOrigins(c.origin));
-				if (!next) next = [];
+				const snapshot =
+					projection?.models ??
+					(context.stored?.etag === c.binding ? restoreCatalog(c.origin, context.stored.models, httpOrigins(c.origin)) : []);
 				context.signal.throwIfAborted();
-				const snapshot = next;
 				await context.publish({
 					persist: { models: snapshot, etag: c.binding },
 					update: () => {
 						models = snapshot;
+						// Unlike the chat inventory, observed classifier IDs are
+						// session-local metadata and never restored from disk.
+						classifiers = projection?.classifiers ?? [];
 						binding = c.binding;
 						pending = undefined;
 					},
 				});
 			} catch (error) {
-				if (error instanceof CatalogError && error.kind === "transient" && binding === c.binding) throw error;
+				if (error instanceof CatalogError && error.kind === "transient" && binding === c.binding) {
+					await context.publish({
+						update: () => {
+							classifiers = [];
+						},
+					});
+					throw error;
+				}
 				// Fail closed on revocation or malformed metadata. A
 				// cancelled generation cannot prune a newer publication (SDK guard).
 				await context.publish({
 					persist: null,
 					update: () => {
 						models = [];
+						classifiers = [];
 						binding = undefined;
 						pending = undefined;
 					},
@@ -272,12 +309,23 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 				throw error instanceof CatalogError ? error : unavailable();
 			}
 		},
+		classify: classifierDispatch((id) => classifiers.find((entry) => entry.id === id), ownsKey, httpOrigins),
 		stream(model, context, requestOptions) {
 			return dispatch(
 				model,
-				(native, safeFetch, gatewayProvider) =>
-					delegate.stream(native, context, {
+				(native, safeFetch, gatewayProvider, observe) =>
+					delegate.stream(native, nativeContext(context, model.id, native), {
 						...requestOptions,
+						onProviderStreamEvent: async (data, actualModel) => {
+							observe(data);
+							await requestOptions?.onProviderStreamEvent?.(data, actualModel);
+						},
+						maxRetries: "eavsClientContract" in native ? 0 : requestOptions?.maxRetries,
+						onPayload: async (payload, actualModel) => {
+							const changed = await requestOptions?.onPayload?.(payload, actualModel);
+							const final = changed === undefined ? payload : changed;
+							return "eavsClientContract" in native ? adaptPayload(final) : final;
+						},
 						headers: gatewayHeaders(requestOptions, gatewayProvider),
 						fetch: safeFetch,
 					}),
@@ -287,9 +335,19 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 		streamSimple(model, context, requestOptions) {
 			return dispatch(
 				model,
-				(native, safeFetch, gatewayProvider) =>
-					delegate.streamSimple(native, context, {
+				(native, safeFetch, gatewayProvider, observe) =>
+					delegate.streamSimple(native, nativeContext(context, model.id, native), {
 						...requestOptions,
+						onProviderStreamEvent: async (data, actualModel) => {
+							observe(data);
+							await requestOptions?.onProviderStreamEvent?.(data, actualModel);
+						},
+						maxRetries: "eavsClientContract" in native ? 0 : requestOptions?.maxRetries,
+						onPayload: async (payload, actualModel) => {
+							const changed = await requestOptions?.onPayload?.(payload, actualModel);
+							const final = changed === undefined ? payload : changed;
+							return "eavsClientContract" in native ? adaptPayload(final) : final;
+						},
 						headers: gatewayHeaders(requestOptions, gatewayProvider),
 						fetch: safeFetch,
 					}),
@@ -301,7 +359,12 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 		model: Model<NativeApi>,
 		// The catalog path already pins the provider; X-Provider makes that pin
 		// explicit so the gateway never falls back to model-name heuristics.
-		run: (native: Model<NativeApi>, safeFetch: typeof fetch, gatewayProvider: string) => ReturnType<Provider["streamSimple"]>,
+		run: (
+			native: Model<NativeApi>,
+			safeFetch: typeof fetch,
+			gatewayProvider: string,
+			observe: (data: unknown) => void
+		) => ReturnType<Provider["streamSimple"]>,
 		key?: string
 	) {
 		return lazyStream(model, async () => {
@@ -309,8 +372,7 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 			if (!known || !key || model.baseUrl !== known.baseUrl || model.api !== known.api)
 				throw new Error("EAVS model unavailable or route changed; refresh and select the model again.");
 			const origin = new URL(known.baseUrl).origin;
-			if (connection({ type: "api_key", key, env: { EAVS_SERVER: origin } })?.binding !== binding)
-				throw new Error("EAVS connection changed; refresh or sign in again.");
+			if (!ownsKey(origin, key)) throw new Error("EAVS connection changed; refresh or sign in again.");
 			// Anthropic's installed SDK appends /v1/messages itself. Only this
 			// validated catalog route loses its terminal /v1 at dispatch; never
 			// normalize arbitrary caller URLs or change OpenAI API bases.
@@ -320,6 +382,7 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 				baseUrl: known.api === "anthropic-messages" ? known.baseUrl.slice(0, -3) : known.baseUrl,
 			};
 			let state: TransportState | undefined;
+			const completion = new CompletionGuard(native.api === "openai-completions");
 			const failure = () => describeFailure(state);
 			let stream: ReturnType<Provider["streamSimple"]>;
 			try {
@@ -332,19 +395,21 @@ export function eavsProvider(options: EavsOptions = {}): Provider<NativeApi> {
 							state = next;
 						}
 					),
-					known.id.slice(0, known.id.indexOf("/"))
+					known.id.slice(0, known.id.indexOf("/")),
+					(data) => completion.observe(data)
 				);
 			} catch {
 				throw new Error(failure());
 			}
 			return (async function* () {
 				try {
-					for await (const event of stream) {
+					for await (const nativeEvent of stream) {
+						const event = completion.finish(nativeEvent);
 						if ("partial" in event) event.partial.model = model.id;
 						if ("message" in event) event.message.model = model.id;
 						if ("error" in event) {
 							event.error.model = model.id;
-							event.error.errorMessage = failure();
+							event.error.errorMessage = completion.errorMessage ?? failure();
 						}
 						yield event;
 					}

@@ -1,81 +1,47 @@
 # pi-error-recovery
 
-Automatically detects and recovers from common provider errors that pi's built-in retry logic does not handle.
+Bounded provider-error recovery after Pi's native retries and queued work have fully settled.
 
-## What it does
+- Correct unsupported reasoning settings using only provider-declared, SDK-known values. An explicit unsupported-reasoning error can disable reasoning.
+- Retry unsupported image input once without image blocks; preserve the original session transcript.
+- Wait for subscription resets only with a parsed relative delay, timezone-qualified ISO timestamp, `resets_at` epoch or explicitly zoned clock. Ambiguous/missing/past reset times stop; timezone-free dates are not guessed.
+- Back off for recognized transient/rate-limit failures through `pi-schedule`, not a blocking shell or a second timer service.
+- Stop for credentials, context limits, policy refusals, cancellation and unknown errors. Never switch models, refresh credentials or compact/delete history automatically.
 
-Pi has built-in retry for transient errors like rate limits (429) and server errors (500/502/503). However, some errors are recoverable client-side configuration issues that require changing a parameter before retrying:
-
-- **Unsupported thinking/reasoning level** — e.g. `400 Unsupported value: 'minimal' is not supported with the 'gpt-5.3-codex-2026-02-24' model. Supported values are: 'none', 'low', 'medium', 'high', and 'xhigh'.`
-- **Reasoning not supported at all** — Some models claim `reasoning: true` but the deployment rejects any reasoning parameter.
-- **Unsupported image input** — Deployment rejects image content even though the model definition allows it.
-
-This extension intercepts these errors, applies the appropriate fix, and retries automatically.
-
-## How it works
-
-1. **Detection** — Hooks `agent_end` and inspects the last assistant message for `stopReason: "error"`.
-2. **Analysis** — Matches error text against known recoverable patterns.
-3. **Fix** — For unsupported thinking levels, parses the supported values from the error and adjusts the thinking level. For unsupported reasoning, disables it.
-4. **Retry** — Sends a `"continue"` follow-up message to re-trigger the turn with the fixed parameters.
-5. **Context filtering** — Error assistant messages are filtered out of the next LLM context so the model isn't confused by them.
-6. **Learning** — Records model-specific restrictions in memory so future requests can be patched preemptively via `before_provider_request`.
-
-## Installation
-
-Copy or symlink this directory into your pi extensions location:
-
-```bash
-# Global
-ln -s $(pwd)/pi-error-recovery ~/.pi/agent/extensions/pi-error-recovery
-
-# Project-local
-ln -s $(pwd)/pi-error-recovery .pi/extensions/pi-error-recovery
-```
-
-Then run `pi` or use `/reload` to load the extension.
+Retries have one persisted episode budget (default 3, maximum 10), not a five-second counter. Success, genuine new user input or `/error-recovery reset` resets it. Delayed actions check the same session, branch leaf, model, thinking setting, configuration and idle state. User changes invalidate them. Learned restrictions no longer silently override later user choices.
 
 ## Configuration
 
-Optional `pi-error-recovery.json` (searched in cwd, `.pi/`, or `~/.pi/agent/`):
+First existing `pi-error-recovery.json`: cwd, `.pi/`, then the global Pi agent directory. Malformed JSON disables recovery. See [example](pi-error-recovery.example.json) and [schema](pi-error-recovery.schema.json).
 
 ```json
 {
   "enabled": true,
   "maxRetries": 3,
   "retryMessage": "continue",
-  "debug": false,
-  "handlers": {
-    "thinkingLevel": true,
-    "imageInput": true,
-    "genericParameter": true
+  "timedRecovery": true,
+  "maxWaitMs": 86400000,
+  "handlers": { "thinkingLevel": true, "imageInput": true },
+  "advisor": {
+    "enabled": false,
+    "provider": "eavs-d3",
+    "model": "vllm-sr/d3-lite",
+    "minProbability": 0.9,
+    "timeoutMs": 1500
   }
 }
 ```
 
-| Option | Default | Description |
-|--------|---------|-------------|
-| `enabled` | `true` | Master switch |
-| `maxRetries` | `3` | Maximum recovery attempts per error type before giving up |
-| `retryMessage` | `"continue"` | Message sent to trigger the retry turn |
-| `debug` | `false` | Show verbose notifications |
-| `handlers.thinkingLevel` | `true` | Enable thinking/reasoning level recovery |
-| `handlers.imageInput` | `true` | Enable image stripping recovery |
-| `handlers.genericParameter` | `true` | Reserved for future generic parameter recovery |
+`genericParameter` and `debug` remain accepted compatibility settings; there is no arbitrary parameter mutator or learned override cache.
 
-## Commands
+Timed recovery requires the matching `pi-schedule` version and honors its `sleep.mode` (`off`, `ask`, `allow`), duration bounds, pending cap and headless restrictions. Unavailable/denied sleep never falls back to immediate retry. `/sleep` lists waits; `/sleep cancel <n|id>` cancels one. Guarded recovery waits are deliberately discarded on reload/session resume because the original live guard cannot be reconstructed; ordinary user/agent sleeps still resume normally.
 
-- `/error-recovery` or `/error-recovery status` — Show current state, learned restrictions, and handler status
-- `/error-recovery reset` — Clear recovery state and learned model restrictions
-- `/error-recovery debug` — List all learned model restrictions
+The optional System One adviser uses registry-resolved authentication. It classifies otherwise-unhandled errors but **cannot authorize actions**, supply reset times or override deterministic rules. It is off by default: enabling it sends best-effort-redacted error text to the configured provider. Redaction is not anonymity. Winning probability—not entropy-style confidence—is thresholded; the threshold is provisional, not production calibration. Advice is not stored as training labels.
 
-## Example recovery flow
+## Commands and private dataset tooling
 
-```
-User: analyze this code
-[pi sends request with thinkingLevel: "minimal"]
-Provider: 400 Unsupported value: 'minimal' is not supported...
-[extension detects error, sets thinkingLevel to "low"]
-[extension sends "continue" follow-up]
-[pi retries with corrected parameters]
-```
+- `/error-recovery [status|debug|reset]`
+- `just test-error-recovery`
+- `just error-corpus …` — local census, restricted JSONL export, explicit label review and evaluation. Use only a consented, redacted corpus.
+
+No extension installation, live reload, model training or publication is performed by these commands.

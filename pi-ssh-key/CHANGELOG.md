@@ -1,5 +1,21 @@
 ## Unreleased
 
+- Tool-origin approval/key selection/passphrase now use the canonical protected port through Pi TUI/RPC or the local TUI. Pin one live controller across stages, bound key-picker pages and all private metadata, and cancel on source/Session loss. Manual fuzzy multi-select remains local; key-load authority and TTL stay at SSH.
+- Preserve domain expiry when the shared presenter deadline aborts at the same instant; never turn expiration into a cancelled or late successful load. Native isolated encrypted-key request/expiry cases pass.
+- The loaded-badge regression now tests actual badges without assuming fuzzy full-path matching excludes another fixture row; exact-base reproduction proved that assertion invalid. Key generation uses an explicit synthetic comment rather than the operator's name/hostname.
+
+- Close the owning native picker, confirmation and masked passphrase prompt on
+  request expiry/cancellation; show the confirmation countdown and report expiry
+  explicitly instead of leaving a stale, clickable approval. Late input still
+  cannot load keys; approval timeout and access TTL remain separate.
+- Pass only the approved key to `ssh-add` (remove a duplicate executable operand
+  that could load an unrelated cwd/ssh-add identity). Supply each passphrase only
+  once so a wrong value cannot loop forever; require add success plus identity
+  verification. Clear prompt buffers/listeners on completion or disposal.
+- Add isolated real-agent encrypted-key request coverage for denial, wrong secret,
+  picker/approval/passphrase expiry, cancellation, stale input, exact identity and
+  TTL. No live keys, runtime installation or remote secret transport changed.
+
 - State current proxy key-grant restrictions in tool metadata without backend
   roadmap prose. Human approval and separate approval/access expiry remain.
 

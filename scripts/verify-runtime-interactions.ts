@@ -20,6 +20,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { matchesSourceRequest, parseSourceFrame } from "../pi-tui-rpc/interaction-source.js";
+import { validateSessionAnnounce } from "../pi-tui-rpc/session-announce.js";
 import {
 	parseInteractionRequestFrame,
 	validateRuntimeEvent,
@@ -35,8 +36,9 @@ function args(argv: string[]) {
 	const opts = {
 		bundle: join(repo, "runtime-interactions", "protocol", "runtime-interactions", "v1"),
 		source: join(repo, "runtime-interactions", "protocol", "runtime-interactions", "SOURCE.json"),
-		coreDir: process.env.OQTO_CORE_DIR ?? join(repo, "..", "oqto"),
-		allowLocalOnly: false,
+		coreDir: process.env.OQTO_CORE_DIR ?? defaultCoreDir(repo),
+		// Explicit escape hatch for machines without a Core checkout; never the default.
+		allowLocalOnly: process.env.PI_CONTRACT_ALLOW_LOCAL_ONLY === "1",
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
@@ -52,6 +54,15 @@ function args(argv: string[]) {
 		}
 	}
 	return opts;
+}
+
+/** Core checkout locations, in order: env, sibling, then $HOME/oqto. */
+function defaultCoreDir(repoRoot: string): string {
+	const candidates = [join(repoRoot, "..", "oqto"), ...(process.env.HOME ? [join(process.env.HOME, "oqto")] : [])];
+	for (const candidate of candidates) {
+		if (existsSync(join(candidate, "scripts", "lint", "runtime_interactions_contract.py"))) return candidate;
+	}
+	return candidates[0];
 }
 
 function sha256(file: string): string {
@@ -222,9 +233,48 @@ function checkCoreVerifier(opts: ReturnType<typeof args>, sourceCommit: string) 
 	pass("Core consumer verifier");
 }
 
+function checkSessionAnnounce(): void {
+	const root = join(repo, "pi-tui-rpc", "protocol", "session-announce");
+	const v1 = join(root, "v1");
+	const source = JSON.parse(readFileSync(join(root, "SOURCE.json"), "utf8")) as {
+		core_commit?: string;
+		manifest_sha256?: string;
+		fixtures_sha256?: string;
+		file_count?: number;
+		files?: number;
+	};
+	if (!/^[a-f0-9]{40}$/.test(source.core_commit ?? "")) fail("session-announce SOURCE core_commit malformed");
+	const manifestFile = join(v1, "manifest.json");
+	if (sha256(manifestFile) !== source.manifest_sha256) fail("session-announce manifest SHA mismatch");
+	if (sha256(join(v1, "fixtures.json")) !== source.fixtures_sha256) fail("session-announce fixtures SHA mismatch");
+	const manifest = JSON.parse(readFileSync(manifestFile, "utf8")) as { files: Record<string, string> };
+	for (const [name, hash] of Object.entries(manifest.files)) {
+		if (sha256(join(v1, name)) !== hash) fail(`session-announce byte mismatch for ${name}`);
+	}
+	const entries = filesUnder(v1).sort();
+	const expected = [...Object.keys(manifest.files), "manifest.json"].sort();
+	if (JSON.stringify(entries) !== JSON.stringify(expected)) fail("session-announce bundle has missing or extra files");
+	const fixtures = JSON.parse(readFileSync(join(v1, "fixtures.json"), "utf8")) as {
+		valid: Array<{ name: string; announce: unknown }>;
+		invalid: Array<{ name: string; raw?: string; announce?: unknown; error: string }>;
+	};
+	for (const row of fixtures.valid) {
+		if (!validateSessionAnnounce(row.announce).ok) fail(`session-announce valid fixture rejected: ${row.name}`);
+	}
+	for (const row of fixtures.invalid) {
+		if (row.raw !== undefined) continue;
+		const result = validateSessionAnnounce(row.announce);
+		if (result.ok || result.code !== row.error) fail(`session-announce invalid fixture mismatch: ${row.name}`);
+	}
+	pass(
+		`session-announce pin ${source.core_commit} + ${entries.length} files + ${fixtures.valid.length} valid / ${fixtures.invalid.length} invalid fixtures`
+	);
+}
+
 const opts = args(process.argv.slice(2));
 const source = JSON.parse(readFileSync(opts.source, "utf8")) as { core_commit: string };
 checkPin(opts);
 checkCorpus(opts);
+checkSessionAnnounce();
 checkCoreVerifier(opts, source.core_commit);
 console.log("runtime interaction contract: ALL CHECKS PASSED");

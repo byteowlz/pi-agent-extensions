@@ -1,0 +1,11 @@
+{
+	"contract": "session-announce",
+	"version": 1,
+	"source": "oqto backend/crates/oqto-protocol/contracts/session-announce/v1",
+	"core_commit": "aca578c023af13244388faa547cd423858bfc854",
+	"manifest_sha256": "1b64d25783520b1eb05102ba4f281f2400fb95421a179b46b1f310ef88c30800",
+	"bundle_digest_sha256": "b4bbeca6e178ca0443b29f0c99345021097f0f204efd674d7e8426dcf4cd4235",
+	"fixtures_sha256": "f3ee5d0310476b19f4fc80865b5db29097e3635f4bec5367093a453d8c9f9f19",
+	"file_count": 5,
+	"files": 4
+}

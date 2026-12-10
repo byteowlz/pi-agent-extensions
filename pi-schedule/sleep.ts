@@ -22,7 +22,7 @@
  */
 
 import * as fs from "node:fs";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -58,6 +58,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+function validSleepPolicy(sleep: Record<string, unknown>): boolean {
+	const finite = (value: unknown, min: number): value is number =>
+		typeof value === "number" && Number.isFinite(value) && value >= min;
+	const min = sleep.minDurationMs ?? DEFAULT_SLEEP_CONFIG.minDurationMs;
+	return (
+		(sleep.mode === undefined || (MODES as readonly unknown[]).includes(sleep.mode)) &&
+		finite(min, 1000) &&
+		finite(sleep.maxDurationMs ?? DEFAULT_SLEEP_CONFIG.maxDurationMs, min) &&
+		sleep.minDurationMs !== null &&
+		sleep.maxDurationMs !== null &&
+		(sleep.maxPending === undefined || (finite(sleep.maxPending, 1) && Number.isInteger(sleep.maxPending)))
+	);
+}
+
+function applySleepSettings(cfg: SleepConfig, sleep: Record<string, unknown>): void {
+	if (typeof sleep.mode === "string" && (MODES as readonly string[]).includes(sleep.mode)) cfg.mode = sleep.mode as SleepMode;
+	if (typeof sleep.minDurationMs === "number" && sleep.minDurationMs >= 1000) cfg.minDurationMs = sleep.minDurationMs;
+	if (typeof sleep.maxDurationMs === "number" && sleep.maxDurationMs >= cfg.minDurationMs)
+		cfg.maxDurationMs = sleep.maxDurationMs;
+	if (typeof sleep.maxPending === "number" && Number.isInteger(sleep.maxPending) && sleep.maxPending >= 1)
+		cfg.maxPending = sleep.maxPending;
+}
+
 /** Config lives in pi-schedule.json (./ , ./.pi/ , ~/.pi/agent/ — first match wins). */
 export function loadSleepConfig(cwd: string): SleepConfig {
 	const home = os.homedir();
@@ -65,21 +88,19 @@ export function loadSleepConfig(cwd: string): SleepConfig {
 	if (home) candidates.push(path.join(home, ".pi", "agent", "pi-schedule.json"));
 	const cfg = { ...DEFAULT_SLEEP_CONFIG };
 	for (const file of candidates) {
-		if (!existsSync(file)) continue;
 		try {
-			const parsed = JSON.parse(readFileSync(file, "utf-8")) as unknown;
-			const sleep = isRecord(parsed) && isRecord(parsed.sleep) ? parsed.sleep : undefined;
-			if (!sleep) continue;
-			if (typeof sleep.mode === "string" && (MODES as readonly string[]).includes(sleep.mode)) cfg.mode = sleep.mode as SleepMode;
-			if (typeof sleep.minDurationMs === "number" && sleep.minDurationMs >= 1000) cfg.minDurationMs = sleep.minDurationMs;
-			if (typeof sleep.maxDurationMs === "number" && sleep.maxDurationMs >= cfg.minDurationMs)
-				cfg.maxDurationMs = sleep.maxDurationMs;
-			if (typeof sleep.maxPending === "number" && Number.isInteger(sleep.maxPending) && sleep.maxPending >= 1)
-				cfg.maxPending = sleep.maxPending;
-		} catch {
-			// malformed config keeps defaults; the file may be mid-edit
+			const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
+			if (isRecord(parsed) && !("sleep" in parsed)) continue;
+			if (!isRecord(parsed) || !isRecord(parsed.sleep) || !validSleepPolicy(parsed.sleep)) {
+				return { ...cfg, mode: "off" };
+			}
+			applySleepSettings(cfg, parsed.sleep);
+			return cfg;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			// Do not treat unreadable or invalid policy as absence or permission.
+			return { ...cfg, mode: "off" };
 		}
-		break; // first match wins
 	}
 	return cfg;
 }
@@ -112,6 +133,8 @@ export interface Wake {
 	createdAt: string;
 	/** ISO timestamp the timer is due; firing removes the entry. */
 	fireAt: string;
+	/** Guarded error-recovery wake; never resumed without its live owner callback. */
+	recoveryToken?: string;
 }
 
 export interface WakeStore {
@@ -128,6 +151,8 @@ export function wakeStorePath(sessionId: string, agentDir?: string): string {
 function parseWake(raw: unknown): Wake | undefined {
 	if (!isRecord(raw)) return undefined;
 	const { id, note, durationMs, fireAt } = raw;
+	if ("recoveryToken" in raw && (typeof raw.recoveryToken !== "string" || !/^[a-f0-9-]{36}$/.test(raw.recoveryToken)))
+		return undefined;
 	if (typeof id !== "string" || !id) return undefined;
 	if (typeof note !== "string") return undefined;
 	if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs <= 0) return undefined;
@@ -138,6 +163,7 @@ function parseWake(raw: unknown): Wake | undefined {
 		durationMs,
 		fireAt,
 		createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
+		...(typeof raw.recoveryToken === "string" ? { recoveryToken: raw.recoveryToken } : {}),
 	};
 }
 
@@ -171,7 +197,7 @@ export function nextWakeId(existing: readonly Wake[]): string {
 
 export function addWake(
 	sessionId: string,
-	input: { note: string; durationMs: number; now?: number },
+	input: { note: string; durationMs: number; now?: number; recoveryToken?: string },
 	agentDir?: string
 ): { wakes: Wake[]; wake: Wake } {
 	const now = input.now ?? Date.now();
@@ -182,6 +208,7 @@ export function addWake(
 		durationMs: input.durationMs,
 		createdAt: new Date(now).toISOString(),
 		fireAt: new Date(now + input.durationMs).toISOString(),
+		...(input.recoveryToken ? { recoveryToken: input.recoveryToken } : {}),
 	};
 	const next = [...wakes, wake];
 	writeWakes(sessionId, next, agentDir);

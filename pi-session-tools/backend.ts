@@ -12,6 +12,18 @@ export interface Route {
 	workspaceId?: string;
 }
 export type Run = (command: string, args: string[], signal?: AbortSignal) => Promise<string>;
+/** Herdr tabs otherwise inherit its daemon's agent, not the caller's live grant.
+ * Borrow only that socket/policy; never forward secrets or claim its process. */
+export function subagentSshEnvArgs(env: NodeJS.ProcessEnv = process.env): string[] {
+	const inherited = {
+		SSH_AUTH_SOCK: env.SSH_AUTH_SOCK ?? "",
+		SSH_AGENT_PID: "",
+		OQTO_SSH_AGENT: env.OQTO_SSH_AGENT ?? "",
+		OQTO_SSH_GRANT_CMD: env.OQTO_SSH_GRANT_CMD ?? "",
+	};
+	return Object.entries(inherited).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
+}
+
 const exec = promisify(execFile);
 export const run: Run = async (command, args, signal) => {
 	const result = await exec(command, args, { timeout: 5000, maxBuffer: 65536, signal });

@@ -8,10 +8,13 @@
  * epoch before and after every await; a stale or absent source yields a typed
  * source status, never an invented identity.
  *
- * This module is deliberately read-only: capabilities, command catalog, queue
- * snapshot, error list and an unavailable receipt lookup. Every other operation
- * refuses with the canonical `unsupported_operation` status, regardless of any
- * lease.
+ * Served operations: capabilities, command catalog, queue snapshot, error list,
+ * an unavailable receipt lookup, and catalog-fenced `command_dispatch` for the
+ * one connection that holds the input lease. Dispatch without that lease is
+ * `authority_denied` before any engine call. Every other operation refuses with
+ * the canonical `unsupported_operation` status, regardless of any lease. Nothing
+ * here replays: a frame that arrives twice is dispatched twice by its sender's
+ * choice, so the host must never resend an uncertain request.
  */
 
 import { readFileSync } from "node:fs";
@@ -67,14 +70,17 @@ if (
 export const RUNTIME_INTERACTIONS_SOURCE_CAPABILITY = TRANSPORT.sourceCapability;
 export const RUNTIME_INTERACTIONS_CONTINUITY_FIELD = TRANSPORT.continuityField;
 
-/** Only these operations are served in this source tranche. */
+/** Observation: served to any negotiated connection. */
 const READ_ONLY_OPS: RuntimeOperation["op"][] = [
 	"capabilities",
 	"command_catalog",
 	"queue_snapshot",
 	"error_list",
 	"receipt_get",
+	"policy_read",
 ];
+/** Effects: served only to the connection that holds the input lease. */
+const CONTROLLER_OPS: RuntimeOperation["op"][] = ["command_dispatch", "policy_apply"];
 
 export interface SourceDeps {
 	adapter: InteractionAdapter;
@@ -82,6 +88,8 @@ export interface SourceDeps {
 	currentSource(): RuntimeSourceIdentity | undefined;
 	/** Existing interaction_negotiate v1 gate for this connection. */
 	negotiated(): boolean;
+	/** Does THIS connection hold the input lease right now? Absent means never. */
+	controls?(): boolean;
 }
 
 export interface SourceParseResult {
@@ -227,10 +235,16 @@ async function resultFor(operation: RuntimeOperation, deps: SourceDeps): Promise
 			};
 		case "command_catalog":
 			return fromAdapter(await deps.adapter.catalog(), (catalog) => ({ kind: "catalog", catalog }));
+		case "command_dispatch":
+			return fromAdapter(await deps.adapter.dispatch(operation), (receipt) => ({ kind: "command_receipt", receipt }));
 		case "queue_snapshot":
 			return fromAdapter(await deps.adapter.queueSnapshot(), (snapshot) => ({ kind: "queue", snapshot }));
 		case "error_list":
 			return fromAdapter(await deps.adapter.errorSnapshot(operation.afterEventId), (snapshot) => ({ kind: "errors", snapshot }));
+		case "policy_read":
+			return fromAdapter(await deps.adapter.policyRead(), (policy) => ({ kind: "policy", policy }));
+		case "policy_apply":
+			return fromAdapter(await deps.adapter.policyApply(operation), (policy) => ({ kind: "policy", policy }));
 		case "receipt_get":
 			// Unavailable receipt lookup in this tranche: no producer registry port.
 			return { kind: "unavailable", family: "permissions", reason: "port_not_configured" };
@@ -256,7 +270,11 @@ export async function handleSourceFrame(value: unknown, deps: SourceDeps): Promi
 	const before = deps.currentSource();
 	if (!before) return status(request.requestId, "source_unavailable");
 	if (!sameSourceIdentity(request.source, before)) return status(request.requestId, "source_changed");
-	if (!READ_ONLY_OPS.includes(request.operation.op)) return status(request.requestId, "unsupported_operation");
+	const effect = CONTROLLER_OPS.includes(request.operation.op);
+	if (!effect && !READ_ONLY_OPS.includes(request.operation.op)) return status(request.requestId, "unsupported_operation");
+	// Checked immediately before the engine call; a lease lost afterwards does not
+	// unsend a started command, so the receipt below stays truthful.
+	if (effect && deps.controls?.() !== true) return status(request.requestId, "authority_denied");
 
 	const result = await resultFor(request.operation, deps);
 

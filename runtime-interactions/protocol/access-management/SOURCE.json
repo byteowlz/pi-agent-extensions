@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/byteowlz/oqto",
+  "path": "backend/crates/oqto-protocol/contracts/access-management/v1",
+  "manifestSha256": "18bdf1c07d4be551120f869ada2654f25eb2b43acca3016d6c5b89996786a691",
+  "contract": "oqto/access-management",
+  "version": 1,
+  "semantics": "Source-owned value-free inventory and exact intents; canonical DTOs are not grants. No credentials, history, outbox or uncertain retry."
+}

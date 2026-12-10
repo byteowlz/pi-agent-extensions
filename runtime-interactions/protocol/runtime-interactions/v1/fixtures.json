@@ -114,6 +114,7 @@
             "generation": "fixture-runtime",
             "revision": 4
           },
+          "scope": "session",
           "changes": [
             {
               "setting": "allowed_models",
@@ -424,7 +425,41 @@
               "pi"
             ],
             "maxSubagents": 2,
-            "confirmTimeoutMs": 10000
+            "confirmTimeoutMs": 10000,
+            "spawningEnabled": true,
+            "defaults": {
+              "allowMode": "confirm",
+              "autoDecision": "deny",
+              "allowedModels": [],
+              "allowedKinds": [
+                "pi"
+              ],
+              "maxSubagents": 3,
+              "confirmTimeoutMs": 60000
+            },
+            "availableKinds": [
+              "pi",
+              "claude"
+            ],
+            "loadouts": [
+              {
+                "name": "fixture-local",
+                "models": [
+                  "fixture/*"
+                ],
+                "allowMode": "auto"
+              }
+            ],
+            "subagents": [
+              {
+                "name": "fixture-child",
+                "label": "Fixture child",
+                "kind": "pi",
+                "model": "fixture/model",
+                "state": "working",
+                "startedAtMs": 1000
+              }
+            ]
           }
         }
       }

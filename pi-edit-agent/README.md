@@ -65,7 +65,7 @@ Optional. Place `edit-agent.json` in `./`, `./.pi/`, or `~/.pi/agent/`:
 
 ```json
 {
-  "continuePrompt": "I edited your previous message. Continue from there.",
+  "continuePrompt": "Continue.",
   "defaultAction": "continue",
   "hideContinuePrompt": true
 }
@@ -73,11 +73,18 @@ Optional. Place `edit-agent.json` in `./`, `./.pi/`, or `~/.pi/agent/`:
 
 | key             | type                          | default                                                       | description                                              |
 | --------------- | ----------------------------- | ------------------------------------------------------------- | -------------------------------------------------------- |
-| `continuePrompt`| string                        | `"I edited your previous message. Continue from there."`      | User message sent to trigger the continuation turn.      |
+| `continuePrompt`| string | `"Continue."` | Extension-owned continuation text; does not announce the edit by default. |
 | `defaultAction` | `"continue"` \| `"editOnly"` | `"continue"`                                                  | What happens when you press Esc on the "what next?" prompt. |
-| `hideContinuePrompt` | boolean | `true` | Send the continuation prompt as a hidden custom message (in LLM context, not rendered as a user turn). `false` restores the visible turn. |
+| `hideContinuePrompt` | boolean | `true` | Hide the extension continuation in the UI. `false` displays it as an extension message, not fabricated human input. |
 
 See `edit-agent.schema.json` / `edit-agent.example.json`.
+
+The exact old shipped prompt, `I edited your previous message. Continue from there.`,
+is normalized to `Continue.` in memory, including copied example configs. Files are
+not rewritten; other explicit custom prompts remain unchanged. Hidden means hidden
+from the UI only: the neutral continuation still reaches the model. Pi converts
+custom messages to its provider-compatible input role, but the stored message stays
+extension-owned. Existing historical notices are not deleted or rewritten.
 
 ## Notes
 

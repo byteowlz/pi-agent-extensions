@@ -30,11 +30,21 @@
  */
 
 import { execFile, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { hostname } from "node:os";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { Key, Text, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import {
+	MAX_PENDING_ACCESS_WAIT_MS,
+	type PendingAccessHandle,
+	PendingAccessWaits,
+} from "../runtime-interactions/pending-access.js";
+import { PrivateUiFlow, privatePromptText } from "../runtime-interactions/private-ui-flow.js";
+import { PRIVATE_CONTROL_EVENT, type PrivateControlCall } from "../runtime-interactions/private-ui.js";
+import { sudoManagement } from "./access-management.js";
 import { SUDO_OUTPUT_CHARS, sudoOutputSchema } from "./output.js";
 
 // ---------------------------------------------------------------------------
@@ -54,6 +64,11 @@ interface SudoConfig {
 	cacheTurns: number;
 	/** Password prompt attempts before giving up. */
 	maxPromptAttempts: number;
+	/**
+	 * How long a privileged tool call waits for the human in total (key unlocked,
+	 * password answered) before it reports that nobody answered. 0 = one prompt only.
+	 */
+	accessWaitMs: number;
 }
 
 const DEFAULT_CONFIG: SudoConfig = {
@@ -63,6 +78,7 @@ const DEFAULT_CONFIG: SudoConfig = {
 	cacheTtlMs: 5 * 60 * 1000,
 	cacheTurns: 0,
 	maxPromptAttempts: 3,
+	accessWaitMs: 10 * 60 * 1000,
 };
 
 let config: SudoConfig = { ...DEFAULT_CONFIG };
@@ -70,7 +86,7 @@ let config: SudoConfig = { ...DEFAULT_CONFIG };
 function loadSudoConfig(): SudoConfig {
 	const cfg = { ...DEFAULT_CONFIG };
 	for (const path of ["pi-sudo.json", joinConfigPath(".pi", "pi-sudo.json"), joinConfigPath("agent", "pi-sudo.json")]) {
-		if (!path || !existsSync(path)) continue;
+		if (!path) continue;
 		try {
 			const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<SudoConfig>;
 			if (parsed.bashGuard === "block" || parsed.bashGuard === "warn" || parsed.bashGuard === "off")
@@ -82,9 +98,14 @@ function loadSudoConfig(): SudoConfig {
 			if (typeof parsed.cacheTurns === "number" && parsed.cacheTurns >= 0) cfg.cacheTurns = Math.floor(parsed.cacheTurns);
 			if (typeof parsed.maxPromptAttempts === "number" && parsed.maxPromptAttempts >= 1)
 				cfg.maxPromptAttempts = Math.floor(parsed.maxPromptAttempts);
+			if (typeof parsed.accessWaitMs === "number" && parsed.accessWaitMs >= 0)
+				cfg.accessWaitMs = Math.min(Math.floor(parsed.accessWaitMs), MAX_PENDING_ACCESS_WAIT_MS);
 			break; // first match wins
-		} catch {
-			// ignore malformed config, keep defaults
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			// An unreadable or malformed higher-priority config cannot grant
+			// permission through a less restrictive fallback.
+			return { ...DEFAULT_CONFIG };
 		}
 	}
 	return cfg;
@@ -417,9 +438,49 @@ export function sudoGuardDecision(cmd: string): GuardDecision {
 // Masked password prompt (custom TUI component)
 // ---------------------------------------------------------------------------
 
-type PasswordPromptResult = { kind: "ok"; password: string } | { kind: "cancelled" } | { kind: "timeout" };
+type PasswordPromptResult =
+	| { kind: "ok"; password: string }
+	| { kind: "cancelled" }
+	| { kind: "timeout" }
+	/** No presenter could show a private prompt to the current controller. Nobody declined. */
+	| { kind: "unavailable" };
 
-async function promptPassword(
+/** Protected-prompt limits are 200/2000 UTF-16 units; a prompt over them is dropped, not shown. */
+const PROMPT_TITLE_UNITS = 160;
+const PROMPT_COMMAND_UNITS = 600;
+const clip = (text: string, units: number) =>
+	text.length <= units ? text : `${text.slice(0, units).replace(/[\uD800-\uDBFF]$/, "")}…`;
+
+/**
+ * Title and message of the password prompt for one privileged command. Always within
+ * the protected-prompt limits, so a long command or reason cannot make the prompt
+ * disappear. A clipped command says so; a retry after a refused password says so.
+ */
+export function sudoPromptText(
+	request: { reason?: string; scope: string; command: string },
+	failedAttempts = 0,
+	maxAttempts = 3
+): { title: string; message: string } {
+	const scope = privatePromptText(request.scope);
+	const command = privatePromptText(request.command).trim();
+	const reason = clip(privatePromptText(request.reason ?? "Privileged execution").trim() || "Privileged execution", 300);
+	const title = clip(
+		failedAttempts > 0
+			? `sudo: incorrect password, try again (${failedAttempts + 1} of ${maxAttempts})`
+			: scope === "local"
+				? "sudo: local password required"
+				: `sudo: password required for ${scope}`,
+		PROMPT_TITLE_UNITS
+	);
+	const shown =
+		command.length <= PROMPT_COMMAND_UNITS
+			? `Exact command: ${command}`
+			: `Command (first ${PROMPT_COMMAND_UNITS} of ${command.length} characters shown): ${clip(command, PROMPT_COMMAND_UNITS)}`;
+	const retry = failedAttempts > 0 ? "sudo refused the previous password. " : "";
+	return { title, message: `${retry}${reason} | Scope: ${clip(scope, 200)} | ${shown}` };
+}
+
+async function promptLocalPassword(
 	ctx: ExtensionContext,
 	title: string,
 	subtitle?: string,
@@ -535,6 +596,31 @@ async function promptPassword(
 		herdrReport("working");
 		herdrRelease();
 	}
+}
+
+async function promptPassword(
+	ctx: ExtensionContext,
+	request: { title: string; subtitle: string; message: string },
+	signal: AbortSignal | undefined,
+	flow: PrivateUiFlow | undefined
+): Promise<PasswordPromptResult> {
+	const { title, subtitle, message } = request;
+	if (!flow) return promptLocalPassword(ctx, title, subtitle, signal);
+	const answer = await flow.ask(
+		{
+			kind: "secret",
+			title: privatePromptText(title),
+			message: privatePromptText(message),
+			timeoutMs: Math.min(120_000, config.promptTimeoutMs || 120_000),
+			maxBytes: 16_384,
+		},
+		async (ownedSignal) => {
+			const result = await promptLocalPassword(ctx, title, subtitle, ownedSignal);
+			return result.kind === "ok" ? { kind: "secret", value: result.password } : { kind: "cancel" };
+		}
+	);
+	if (answer.kind === "unavailable") return { kind: "unavailable" };
+	return answer.kind === "secret" ? { kind: "ok", password: answer.value } : { kind: "cancelled" };
 }
 
 // ---------------------------------------------------------------------------
@@ -667,6 +753,208 @@ export function runPrivileged(
 // Ensure we have a working password, prompting + retrying as needed
 // ---------------------------------------------------------------------------
 
+/**
+ * Options put before the caller's own, so they win: this process has no terminal,
+ * so ssh must never wait for a key passphrase, a login password or a host-key
+ * answer. Without them a locked key made the connection hang until the timeout.
+ */
+export const SSH_NONINTERACTIVE = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"] as const;
+
+export type SshReach = "ok" | "auth" | "host_key" | "unreachable" | "failed";
+
+/** ssh's own failure (exit 255), read from its stderr. Never a sudo password verdict. */
+export function classifySshFailure(stderr: string): Exclude<SshReach, "ok"> {
+	if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|No .* host key is known/i.test(stderr))
+		return "host_key";
+	if (/Permission denied|Too many authentication failures|no mutual signature|sign_and_send_pubkey/i.test(stderr)) return "auth";
+	if (
+		/Could not resolve hostname|Connection refused|Connection timed out|Operation timed out|No route to host|Network is unreachable|Connection closed|kex_exchange_identification/i.test(
+			stderr
+		)
+	)
+		return "unreachable";
+	return "failed";
+}
+
+/** What the agent is told. Says plainly that no sudo password was asked for or used. */
+export function sshReachMessage(reach: Exclude<SshReach, "ok">, host: string): string {
+	const target = privatePromptText(host).slice(0, 200);
+	const tail = "No sudo password was requested or sent.";
+	switch (reach) {
+		case "auth":
+			return `ssh could not authenticate to ${target} without interaction: its key is not unlocked in this Session's agent, or the host wants a login password. Unlock the key first (request_ssh_access; Oqto: Machines, SSH keys), then retry. ${tail}`;
+		case "host_key":
+			return `ssh does not trust the host key of ${target} and cannot ask here. Connect to it once from a terminal to accept or fix the host key, then retry. ${tail}`;
+		case "unreachable":
+			return `ssh could not reach ${target} (name, network or port). ${tail}`;
+		default:
+			return `ssh to ${target} failed before sudo could run. ${tail}`;
+	}
+}
+
+/**
+ * Open and close one non-interactive connection before any human is asked for a
+ * sudo password. stdin is closed: nothing can be typed into this process.
+ */
+export function sshPreflight(
+	sshArgs: string[],
+	host: string,
+	signal: AbortSignal | undefined,
+	timeoutMs = 20_000,
+	program = "ssh"
+): Promise<SshReach> {
+	if (signal?.aborted) return Promise.resolve("failed");
+	return new Promise((resolve) => {
+		const child = spawn(program, [...SSH_NONINTERACTIVE, ...sshArgs, host, "true"], {
+			stdio: ["ignore", "ignore", "pipe"],
+			env: process.env,
+		});
+		let stderr = "";
+		let settled = false;
+		const finish = (reach: SshReach) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", stop);
+			resolve(reach);
+		};
+		const stop = () => {
+			child.kill("SIGKILL");
+			finish("failed");
+		};
+		const timer = setTimeout(() => {
+			child.kill("SIGKILL");
+			finish("unreachable");
+		}, timeoutMs);
+		signal?.addEventListener("abort", stop, { once: true });
+		child.stderr.on("data", (d: Buffer) => {
+			if (stderr.length < 8192) stderr += d.toString("utf8");
+		});
+		child.on("error", () => finish("failed"));
+		child.on("close", (code) => finish(code === 0 ? "ok" : classifySshFailure(stderr)));
+	});
+}
+
+/**
+ * One password check with no side effect. Only sudo's own refusal counts as
+ * "rejected"; a timeout, an abort or any other failure is "failed", never a denial.
+ */
+export async function checkSudoPassword(
+	program: string,
+	args: string[],
+	password: string,
+	signal: AbortSignal | undefined,
+	timeoutMs = 15_000
+): Promise<"accepted" | "rejected" | "failed"> {
+	const result = await runPrivileged(program, args, password, signal, timeoutMs);
+	if (result.cancelled || result.timedOut) return "failed";
+	if (result.exitCode === 0) return "accepted";
+	return result.authFailed ? "rejected" : "failed";
+}
+
+export const PROMPT_EXPIRED = "Human authorization expired.";
+
+/**
+ * One privileged tool call that waits for the human instead of failing when a
+ * 120 s prompt goes unseen (owner 2026-11-22). While it waits it publishes what it
+ * needs, in order, so any client can show it:
+ *
+ * - remote: the host must be reachable without interaction. A locked SSH key is
+ *   waited for (the host is tried again every few seconds) until it is unlocked.
+ * - then the sudo password: a prompt nobody answered, or that could not be shown,
+ *   is offered again until someone is there, or the scope has been granted.
+ *
+ * A human Cancel, an abort and any other ssh failure end it at once. Nothing is
+ * retried after a password was refused beyond the existing attempt limit.
+ */
+export async function sudoWithAccessWait(o: {
+	host?: string;
+	reason?: string;
+	waitMs: number;
+	waits: PendingAccessWaits;
+	now(): number;
+	/** The tool call was aborted or the Session moved on. */
+	stopped(): boolean;
+	pause(ms: number): Promise<void>;
+	/** A usable password is cached for this scope: no human is needed. */
+	cached(): boolean;
+	/** Remote only: one non-interactive connection. */
+	reach?(): Promise<SshReach>;
+	/** One prompt-and-run. Throws `PROMPT_EXPIRED` when nobody answered in time. */
+	attempt(): Promise<EnsureOutcome>;
+}): Promise<EnsureOutcome> {
+	const deadline = o.now() + o.waitMs;
+	const mayWait = () => o.waitMs > 0 && o.now() < deadline;
+	const waited = `${Math.max(1, Math.round(o.waitMs / 60_000))} min`;
+	const target = o.host ? privatePromptText(o.host).slice(0, 120) : "this computer";
+	let wait: PendingAccessHandle | undefined;
+	const publish = (keyDone: boolean) => {
+		if (o.waitMs <= 0) return;
+		wait ??= o.waits.open({
+			subject: `sudo on ${target}`,
+			reason: o.reason,
+			steps: o.host
+				? [
+						{ area: "keys", label: `SSH key for ${target}`, done: keyDone },
+						{ area: "sudo", label: `sudo password for ${target}` },
+					]
+				: [{ area: "sudo", label: `sudo password for ${target}` }],
+			waitMs: Math.max(1, deadline - o.now()),
+		});
+		if (keyDone && o.host) wait.done(0);
+	};
+	try {
+		for (;;) {
+			let again: "key" | "prompt" | undefined;
+			if (o.reach && o.host && !o.cached()) {
+				const reach = await o.reach();
+				if (reach === "auth" && mayWait()) {
+					publish(false);
+					again = "key";
+				} else if (reach !== "ok") {
+					return { error: sshReachMessage(reach, o.host), code: `ssh_${reach}` };
+				}
+			}
+			if (!again) {
+				// From here a human is needed unless the password is already cached.
+				if (!o.cached()) publish(true);
+				try {
+					const outcome = await o.attempt();
+					const unanswered = "error" in outcome && (outcome.code === "prompt_unavailable" || outcome.code === "prompt_timeout");
+					if (!unanswered || !mayWait()) return outcome;
+					again = "prompt";
+				} catch (error) {
+					if (!(error instanceof Error) || error.message !== PROMPT_EXPIRED)
+						return { error: "Human authorization cancelled or unavailable", code: "cancelled", cancelled: true };
+					if (!mayWait() || o.stopped())
+						return {
+							error: `sudo: the password prompt expired without an answer. Nobody declined. ${GRANT_HINT}`,
+							code: "prompt_timeout",
+							timedOut: true,
+						};
+					again = "prompt";
+				}
+			}
+			await o.pause(again === "key" ? 5000 : 2000);
+			if (o.stopped())
+				return { error: "Privileged execution aborted while waiting for access", code: "aborted", cancelled: true };
+			if (o.now() >= deadline)
+				return again === "key" && o.host
+					? { error: `${sshReachMessage("auth", o.host)} Waited ${waited} for the key.`, code: "ssh_auth", timedOut: true }
+					: {
+							error: `sudo: nobody answered the password prompt within ${waited}. Nobody declined. ${GRANT_HINT}`,
+							code: "prompt_timeout",
+							timedOut: true,
+						};
+		}
+	} finally {
+		wait?.close();
+	}
+}
+
+/** What the agent can truthfully tell the user when no one answered. */
+const GRANT_HINT = "The user can grant sudo ahead of time (Oqto: Sudo, Grant sudo; terminal: /sudo-test) and then ask to retry.";
+
 type EnsureOutcome = SudoRunResult | { error: string; code: string; cancelled?: boolean; timedOut?: boolean };
 
 async function ensurePasswordAndRun(
@@ -676,24 +964,31 @@ async function ensurePasswordAndRun(
 	signal: AbortSignal | undefined,
 	ctx: ExtensionContext,
 	scope: string,
-	runner: (password: string) => Promise<SudoRunResult>
+	runner: (password: string) => Promise<SudoRunResult>,
+	flow?: PrivateUiFlow
 ): Promise<EnsureOutcome> {
 	let attempts = 0;
 
 	while (attempts < config.maxPromptAttempts) {
 		if (!cacheHasPassword(scope)) {
-			const title = scope === "local" ? "sudo: local password required" : `sudo: password required for ${scope}`;
+			const { title, message } = sudoPromptText({ reason, scope, command }, attempts, config.maxPromptAttempts);
 			const subtitle = reason
 				? `${reason} — will run: ${truncateForDisplay(command, 80)}`
 				: `will run: ${truncateForDisplay(command, 80)}`;
 			if (signal?.aborted)
 				return { error: "Privileged execution aborted before authorization", code: "aborted", cancelled: true };
-			const prompted = await promptPassword(ctx, title, subtitle, signal);
+			const prompted = await promptPassword(ctx, { title, subtitle, message }, signal, flow);
 			if (prompted.kind === "timeout") {
 				return {
 					error: `sudo: password prompt timed out after ${Math.round(config.promptTimeoutMs / 1000)}s with no answer`,
 					code: "prompt_timeout",
 					timedOut: true,
+				};
+			}
+			if (prompted.kind === "unavailable") {
+				return {
+					error: `sudo: the password prompt could not be shown to the Session's current controller, so nobody was asked. ${GRANT_HINT}`,
+					code: "prompt_unavailable",
 				};
 			}
 			if (prompted.kind === "cancelled") {
@@ -703,6 +998,7 @@ async function ensurePasswordAndRun(
 				attempts = attempts + 1;
 				continue;
 			}
+			flow?.check();
 			cacheSet(prompted.password, scope);
 		}
 
@@ -712,6 +1008,7 @@ async function ensurePasswordAndRun(
 			continue;
 		}
 
+		flow?.check();
 		const result = await runner(pw);
 
 		if (result.cancelled || result.timedOut) return result;
@@ -755,8 +1052,58 @@ export type SudoExecInput = {
 	timeout?: number;
 };
 
+function setSudoCachePolicy(seconds: number, turns: number): void {
+	config.cacheTtlMs = seconds * 1000;
+	config.cacheTurns = turns;
+	for (const scope of passwordCache.keys()) {
+		const entry = passwordCache.get(scope);
+		if (entry) cacheSet(entry.password, scope);
+	}
+}
+const sudoScopeId = (scope: string) => `sudo:${createHash("sha256").update(scope).digest("hex")}`;
+
 export default function pisudo(pi: ExtensionAPI): void {
 	config = loadSudoConfig();
+	let humanLifetime = new AbortController();
+	const stopHumanRequests = () => {
+		humanLifetime.abort();
+		humanLifetime = new AbortController();
+	};
+	pi.on("session_before_switch", stopHumanRequests);
+	pi.on("session_before_fork", stopHumanRequests);
+	pi.on("session_tree", stopHumanRequests);
+	// What waiting privileged tool calls need, offered to the bridge for every client.
+	const accessWaits = new PendingAccessWaits(pi.events);
+	const management = sudoManagement<ExtensionContext>(pi.events, () => humanLifetime.signal, {
+		inspect: () => ({
+			kind: "sudo",
+			ttl_seconds: config.cacheTtlMs / 1000,
+			turns: config.cacheTurns,
+			scopes: cacheScopes().map((scope) => {
+				const remaining = cacheRemainingTurns(scope);
+				return {
+					id: sudoScopeId(scope),
+					label: scope,
+					expires_at_ms: passwordCache.get(scope)?.expiresAt || null,
+					turns_remaining: Number.isFinite(remaining) ? remaining : null,
+				};
+			}),
+		}),
+		setPolicy: setSudoCachePolicy,
+		forget: (ids) => {
+			for (const scope of cacheScopes()) if (ids.includes(sudoScopeId(scope))) cacheClear(scope);
+		},
+		machine: () =>
+			hostname()
+				.replace(/[\p{Cc}\p{Cf}]/gu, " ")
+				.slice(0, 120) || "this machine",
+		// -k: ignore cached OS credentials, so a wrong password cannot pass on a live timestamp.
+		verify: (password, signal) => checkSudoPassword("sudo", ["-k", "-S", "-p", "", "--", "true"], password, signal),
+		cacheLocal: (password) => cacheSet(password, "local"),
+	});
+	pi.events?.on?.(PRIVATE_CONTROL_EVENT, (value) => {
+		if (value && typeof value === "object") management(value as PrivateControlCall<ExtensionContext>);
+	});
 
 	// Completed agent turns drive the turn-based cache policy.
 	pi.on("agent_end", async (_event, ctx) => {
@@ -765,12 +1112,14 @@ export default function pisudo(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		stopHumanRequests();
 		// A new session starts with an empty cache; clear any stale segment.
 		bindStatusContext(ctx);
 	});
 
 	// ---- session_shutdown: drop the cached password ---------------------
 	pi.on("session_shutdown", async () => {
+		stopHumanRequests();
 		stopStatusTimer();
 		clearSudoStatus();
 		cacheClear();
@@ -781,10 +1130,19 @@ export default function pisudo(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event, ctx) => {
 		statusContext = ctx;
 		if (!isToolCallEventType("bash", event)) return;
-		const cmd = event.input.command ?? "";
-		const decision = sudoGuardDecision(cmd);
-		if (!decision.block) return undefined;
-		if (config.bashGuard === "off") return undefined;
+		if (config.bashGuard === "off") return;
+		let cmd: string;
+		let decision: ReturnType<typeof sudoGuardDecision>;
+		try {
+			cmd = event.input.command;
+			if (typeof cmd !== "string") {
+				return { block: true, reason: "pi-sudo: bash command could not be validated" };
+			}
+			decision = sudoGuardDecision(cmd);
+		} catch {
+			return { block: true, reason: "pi-sudo: bash guard could not check this command" };
+		}
+		if (!decision.block) return;
 		// Explicit escape hatch for false positives (sudo appearing only as text).
 		if (cmd.includes(GUARD_ALLOW_TOKEN)) {
 			try {
@@ -924,14 +1282,71 @@ export default function pisudo(pi: ExtensionAPI): void {
 		}
 
 		const scope = host ? `remote:${host}` : "local";
-		const outcome = await ensurePasswordAndRun(command, reason, timeoutMs, signal, ctx, scope, (pw) =>
-			host
-				? runPrivileged("ssh", [...sshArgs, host, `sudo -S -p '' -- bash -lc ${shellQuote(command)}`], pw, signal, timeoutMs)
-				: runPrivileged("sudo", ["-S", "-p", "", "--", "bash", "-lc", command], pw, signal, timeoutMs)
-		);
+		const lifetime = humanLifetime.signal;
+		const stopped = () => (signal?.aborted ?? false) || lifetime.aborted;
+		const outcome = await sudoWithAccessWait({
+			host,
+			reason,
+			waitMs: config.accessWaitMs,
+			waits: accessWaits,
+			now: Date.now,
+			stopped,
+			pause: (ms) =>
+				new Promise<void>((resolve) => {
+					const done = () => {
+						clearTimeout(timer);
+						signal?.removeEventListener("abort", done);
+						lifetime.removeEventListener("abort", done);
+						resolve();
+					};
+					const timer = setTimeout(done, ms);
+					signal?.addEventListener("abort", done, { once: true });
+					lifetime.addEventListener("abort", done, { once: true });
+				}),
+			cached: () => cacheHasPassword(scope),
+			// Reach the host before anyone is asked for a password: a locked SSH key
+			// must surface as itself, not as a sudo prompt followed by a hang.
+			...(host ? { reach: () => sshPreflight(sshArgs, host, signal) } : {}),
+			attempt: async () => {
+				const flow = new PrivateUiFlow(pi.events, signal, lifetime);
+				try {
+					return await ensurePasswordAndRun(
+						command,
+						reason,
+						timeoutMs,
+						flow.signal,
+						ctx,
+						scope,
+						(pw) =>
+							host
+								? runPrivileged(
+										"ssh",
+										[...SSH_NONINTERACTIVE, ...sshArgs, host, `sudo -S -p '' -- bash -lc ${shellQuote(command)}`],
+										pw,
+										flow.signal,
+										timeoutMs
+									).then((result) =>
+										// Exit 255 is ssh's own failure. It says nothing about the sudo password,
+										// so it must not clear the cache or trigger another password prompt.
+										result.exitCode === 255 && !result.cancelled && !result.timedOut ? { ...result, authFailed: false } : result
+									)
+								: runPrivileged("sudo", ["-S", "-p", "", "--", "bash", "-lc", command], pw, flow.signal, timeoutMs),
+						flow
+					);
+				} finally {
+					if (flow.signal.aborted) cacheClear(scope);
+					flow.close();
+				}
+			},
+		});
 
 		if ("error" in outcome) {
 			return errorResult(outcome.error, outcome.code, outcome.cancelled, outcome.timedOut);
+		}
+		// A cached password skips the preflight; an ssh-level failure is still named as one.
+		if (host && outcome.exitCode === 255 && !outcome.cancelled && !outcome.timedOut) {
+			const reach = classifySshFailure(outcome.stderr);
+			if (reach !== "failed") return errorResult(sshReachMessage(reach, host), `ssh_${reach}`);
 		}
 
 		const details: SudoExecDetails = {
@@ -1054,13 +1469,7 @@ export default function pisudo(pi: ExtensionAPI): void {
 					return;
 				}
 			}
-			config.cacheTtlMs = secs * 1000;
-			if (tokens[1] !== undefined) config.cacheTurns = turns;
-			// Re-stamp existing entries so the new policy applies from now.
-			for (const scope of passwordCache.keys()) {
-				const entry = passwordCache.get(scope);
-				if (entry) cacheSet(entry.password, scope);
-			}
+			setSudoCachePolicy(secs, tokens[1] !== undefined ? turns : config.cacheTurns);
 			ctx.ui.notify(
 				`sudo: cache now valid for ${secs > 0 ? `${secs}s` : "no expiry"}${tokens[1] !== undefined ? ` / ${turns > 0 ? `${turns} turns` : "unlimited turns"}` : ""}`,
 				"info"

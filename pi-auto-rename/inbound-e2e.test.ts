@@ -24,10 +24,12 @@ async function fakeHost() {
 	const root = mkdtempSync(join(tmpdir(), "pi-e2e-herdr-"));
 	const socketPath = join(root, "herdr.sock");
 	const streams = new Set<import("node:net").Socket>();
-	let buffer = "";
 	const state = { paneCount: 1, sessionFile: SESSION_FILE };
 	const server: Server = createServer((socket) => {
+		let buffer = "";
 		socket.setEncoding("utf8");
+		socket.on("close", () => streams.delete(socket));
+		socket.on("error", () => socket.destroy());
 		socket.on("data", (chunk: string) => {
 			buffer += chunk;
 			const lines = buffer.split("\n");

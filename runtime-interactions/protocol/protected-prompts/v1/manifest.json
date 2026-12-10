@@ -1,0 +1,33 @@
+{
+  "contract": "oqto/protected-prompts",
+  "files": {
+    "LICENSE": "647221b987aeb9a07979d10ff7ca51dea253d3baca226aee75838f7f72b72bf1",
+    "ProtectedAnswer.ts": "22b7662acae41cb137d7d8857c17e7ae9b13b12d3ed5a9bffa8aaba813a43733",
+    "ProtectedAvailability.ts": "9fbc62ab50406fef593e249c1f4ec916c167da960a51cdbc6b1e068312b56165",
+    "ProtectedOption.ts": "46e6ec568218c96f9d70e7eeff35668bf609e98fcb7882775dd59065adcfb156",
+    "ProtectedOutcome.ts": "e13b62b6ab9210000ec76d3da9b359b9a5ba1f54b38d6099d05ba85de4794b92",
+    "ProtectedPresentation.ts": "6f8b5938517c3d98d7f59bb6c2fd18a64b4b6a8a8bccc42e44239d411b98e71c",
+    "ProtectedPrompt.ts": "07a597d189772d5dffcb74e210af2cb9d9d2756f207c6f12f90576d551efcc5c",
+    "ProtectedReceipt.ts": "371d43ea148d9c9f7a4ae24ad44914e589515e518ca9c9f0c90107d1d7fba1ef",
+    "ProtectedReply.ts": "436465027bc4bd8348cbd1adf4d5ee11f8f3c3651391f19238e4231eb1780afa",
+    "ProtectedSnapshot.ts": "abd315bd912456ebda308f435559eb63982aadbb94194ed7131bee346f8fc71d",
+    "RuntimeId.ts": "22b1fc4a3ed0424015a2b99ad994ffcb330de76edca1e3f9d96f5742277506ba",
+    "RuntimeRevision.ts": "e41a845ded5ec17753a69aaeb4b84245751524480c1ee211f72c46f32b86ffab",
+    "RuntimeVersion.ts": "5b8f14f05c9e38e9849bd710bcdc8624cd670ec916abbefd63ae00f96f43e47a",
+    "answer.schema.json": "42ad1744aa8f02a679ea088810ed5f7bcb3bddd982d6a260f8b63ddc756969e6",
+    "fixture-types.ts": "a3f46f7409b832a2004473449b071d7b5862e647297d6fd6cb0a9c0d90c6972b",
+    "fixtures.json": "33929a7b7ef45206b37bcca74280ad809839c1c9a665b7ee17ad00c8fcb6a8de",
+    "prompt.schema.json": "5c06102c1041d3cea310fb377daac7d05e56becf226412f382508cced8116353",
+    "receipt.schema.json": "be67d8fcf46635ad25e7acb0299f7138a22c2a42d0c7a51f17ff11b2977c25ba",
+    "reply.schema.json": "26d7edac4ce5d76747f9351030cad798897678633ac02543a49a3b6b35d290a9",
+    "snapshot.schema.json": "203039282f9750b54d8ee909980dd71ecbefab99a5aa8e8fba30a2bc608c8e5b"
+  },
+  "inputs": {
+    "export_protected_prompts.rs": "f155e6901673319aaf9aacf7784e7fe7efc2d33e4c1756be243eb5b4c5f2b7db",
+    "protected_prompts.rs": "833973fbea24d72579490af5386ac4ac788cec4a957f86282a408865b2cd164e",
+    "runtime_interactions.rs": "e60b3fef5b299da4724d3fb1a87da615b2e57c5af22a81e89449cc9acc78cb91"
+  },
+  "semantics": "Schema is shape only. Bounded semantic validation and current authenticated admission remain mandatory. Live only; never history, outbox or logging; an answer is not a domain grant.",
+  "source": "oqto-protocol/src/protected_prompts.rs",
+  "version": 1
+}

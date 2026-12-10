@@ -13,6 +13,7 @@ function writeSession(proj: string): string {
 	writeFileSync(
 		file,
 		`${[
+			JSON.stringify({ type: "session", id: SESSION_ID, cwd: proj }),
 			JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "needle phrase here" }] } }),
 			JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "the response" }] } }),
 		].join("\n")}\n`

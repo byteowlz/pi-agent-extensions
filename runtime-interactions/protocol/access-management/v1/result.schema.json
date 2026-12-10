@@ -1,0 +1,369 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AccessResult",
+  "description": "Value-free domain receipt. Partial effects remain explicit, never retried.",
+  "type": "object",
+  "required": [
+    "applied",
+    "outcome",
+    "version"
+  ],
+  "properties": {
+    "applied": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/RuntimeId"
+      }
+    },
+    "outcome": {
+      "$ref": "#/definitions/AccessOutcome"
+    },
+    "snapshot": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AccessSnapshot"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "version": {
+      "$ref": "#/definitions/RuntimeVersion"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AccessCredential": {
+      "description": "One release of a task credential to this Session. Never the value.",
+      "type": "object",
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "expires_at_ms": {
+          "description": "Absolute epoch milliseconds; None lasts until the Session ends or it is forgotten.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuntimeRevision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "description": "Issued per grant: a replacement under the same name has another id.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeId"
+            }
+          ]
+        },
+        "name": {
+          "description": "Environment variable name the value is injected as.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AccessKey": {
+      "type": "object",
+      "required": [
+        "comment",
+        "fingerprint",
+        "id",
+        "loaded",
+        "locked",
+        "managed",
+        "name",
+        "path"
+      ],
+      "properties": {
+        "comment": {
+          "type": "string"
+        },
+        "expires_at_ms": {
+          "description": "Absolute epoch milliseconds; None means no source-owned timed expiry.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuntimeRevision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "loaded": {
+          "type": "boolean"
+        },
+        "locked": {
+          "type": "boolean"
+        },
+        "managed": {
+          "description": "Only identities this source added can be removed/refreshed by it.",
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AccessMachine": {
+      "type": "object",
+      "required": [
+        "hostname",
+        "id",
+        "identity_files",
+        "name",
+        "port",
+        "user"
+      ],
+      "properties": {
+        "hostname": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "identity_files": {
+          "description": "Configuration metadata only, not a connection, grant or key match.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "user": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AccessOutcome": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "partial",
+        "unknown",
+        "cancelled",
+        "expired",
+        "stale",
+        "unavailable",
+        "failed",
+        "denied"
+      ]
+    },
+    "AccessSnapshot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "default_ttl_seconds",
+            "keys",
+            "kind",
+            "revision",
+            "writable"
+          ],
+          "properties": {
+            "default_ttl_seconds": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/AccessKey"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "keys"
+              ]
+            },
+            "revision": {
+              "$ref": "#/definitions/RuntimeId"
+            },
+            "writable": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "complete",
+            "kind",
+            "machines",
+            "revision"
+          ],
+          "properties": {
+            "complete": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "machines"
+              ]
+            },
+            "machines": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/AccessMachine"
+              }
+            },
+            "revision": {
+              "$ref": "#/definitions/RuntimeId"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "revision",
+            "scopes",
+            "ttl_seconds",
+            "turns"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "sudo"
+              ]
+            },
+            "revision": {
+              "$ref": "#/definitions/RuntimeId"
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/AccessSudoScope"
+              }
+            },
+            "ttl_seconds": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "turns": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "credentials",
+            "kind",
+            "revision",
+            "writable"
+          ],
+          "properties": {
+            "credentials": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/AccessCredential"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "credentials"
+              ]
+            },
+            "revision": {
+              "$ref": "#/definitions/RuntimeId"
+            },
+            "writable": {
+              "description": "False: this source can list but not provide or forget (for example a proxy).",
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "AccessSudoScope": {
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "expires_at_ms": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuntimeRevision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "label": {
+          "type": "string"
+        },
+        "turns_remaining": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeId": {
+      "description": "Opaque source-issued identity. Names, timestamps and visible order are not IDs.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "RuntimeRevision": {
+      "description": "JSON-safe revision, independent from a request revision or generation.",
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 9007199254740991.0,
+      "minimum": 0.0
+    },
+    "RuntimeVersion": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1.0,
+      "minimum": 1.0
+    }
+  }
+}

@@ -20,7 +20,8 @@ test("canonical maintained-tool manifest covers every registration and schema cl
 	const extensions = readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && entry.name.startsWith("pi-")).map(entry => entry.name).sort();
 	expect(Object.keys(manifest.extensions).sort()).toEqual(extensions);
 	for (const extension of extensions) {
-		const source = readFileSync(join(root, extension, "index.ts"), "utf8");
+		const source = readFileSync(join(root, extension, "index.ts"), "utf8") +
+			(extension === "pi-session-tools" ? readFileSync(join(root, extension, "handoff.ts"), "utf8") : "");
 		const contracts = manifest.extensions[extension as keyof typeof manifest.extensions];
 		const registrations = source.match(/\.registerTool\s*\(/g) ?? [];
 		expect(registrations.length).toBe(Object.keys(contracts).length);

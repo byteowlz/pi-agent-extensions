@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.json",
+  "include": ["index.ts", "private-ui.ts", "protocol.ts"],
+  "exclude": []
+}

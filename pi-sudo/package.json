@@ -1,6 +1,6 @@
 {
   "name": "@byteowlz/pi-sudo",
-  "version": "3.0.0",
+  "version": "3.3.1",
   "description": "First-class sudo support for pi: masked password prompt, in-process credential cache, and a guard against pam_faillock lockouts.",
   "type": "module",
   "keywords": [

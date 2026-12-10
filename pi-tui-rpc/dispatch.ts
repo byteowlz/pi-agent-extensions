@@ -16,6 +16,8 @@ export interface ModelSummary {
 	id: string;
 	name?: string;
 	provider: string;
+	/** The gateway's configured provider for this model; absent for direct providers. */
+	upstream?: string;
 	api?: string;
 	reasoning?: boolean;
 	contextWindow?: number;

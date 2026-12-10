@@ -1,0 +1,87 @@
+{
+  "type": "object",
+  "required": [
+    "op"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "op": {
+      "type": "string",
+      "enum": [
+        "diagnostics",
+        "tabs",
+        "read",
+        "snapshot",
+        "resolve",
+        "click",
+        "fill",
+        "press",
+        "navigate",
+        "tab_open",
+        "tab_close",
+        "page_tools",
+        "page_tool_call"
+      ]
+    },
+    "args": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tab_id": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Tab id from the tabs tool."
+        },
+        "document_id": {
+          "type": "string",
+          "description": "Optional. Defaults to the tab's currently granted document."
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384,
+          "description": "Default 4096."
+        },
+        "role": {
+          "type": "string",
+          "description": "Lowercase ARIA role, e.g. button, textbox, link."
+        },
+        "name": {
+          "type": "string"
+        },
+        "ref": {
+          "type": "string",
+          "description": "Single-use ref from snapshot or resolve."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 8192
+        },
+        "key": {
+          "type": "string",
+          "enum": [
+            "Enter",
+            "Tab",
+            "Escape"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "args": {
+          "type": "object",
+          "description": "Tool arguments."
+        },
+        "revision": {
+          "type": "string",
+          "description": "Catalog revision from page_tools."
+        }
+      },
+      "description": "diagnostics: Export a sanitized diagnostic trace: versions, connection state, grant counts and operation outcomes. No page/chat content, URLs, credentials, inputs/outputs or HAR. Review timestamps/work patterns before sharing.\ntabs: List the tabs the user has granted, with their document ids and grant mode. Ungranted tabs are never shown.\nread requires tab_id: Read a granted page's visible text, bounded.\nsnapshot requires tab_id: List a granted page's interactive elements with single-use refs.\nresolve requires tab_id, role, name: Find exactly one visible, enabled element by ARIA role and accessible name and get a fresh ref. Ambiguous or missing targets are refused; do not guess.\nclick requires tab_id, ref: Click an element (needs a control grant).\nfill requires tab_id, ref, text: Replace a text field's value (needs a control grant). Password and file inputs are refused.\npress requires tab_id, ref, key: Press Enter, Tab or Escape on an element (needs a control grant).\nnavigate requires tab_id, url: Navigate a shared tab within its site (needs control); an agent tab may go anywhere. The share follows the tab: call tabs for the new document_id.\ntab_open requires url: Open a background tab in brwsr's own tab group. The result's access field says whether it is usable (control) or still needs the owner (none).\ntab_close requires tab_id: Close a background tab that brwsr opened itself. Refuses a selected tab.\npage_tools requires tab_id: List the page's own WebMCP tools (untrusted page data).\npage_tool_call requires tab_id, name, args, revision: Call one of the page's WebMCP tools; needs control plus the user's separate page-tool consent."
+    }
+  }
+}

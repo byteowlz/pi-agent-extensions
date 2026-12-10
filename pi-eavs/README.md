@@ -18,6 +18,33 @@ only trusted extensions. Never enter an operator/master key. The extension
 accepts the `eavs-…` virtual-key format, but only the server can enforce key
 scope. It never requests or manages operator credentials.
 
+## Required harness adapters
+
+A scoped catalog may declare `client_contract: "claude-agent-v1"`. Version 0.3.0
+preserves this requirement through cache restoration, adapts Pi-owned prompt
+scaffolding through structured options, and sends an exact final-instruction
+handoff for a separately implemented SDK endpoint. User instructions, context,
+skills and tool selection remain client-owned. Unknown contracts, opaque forced
+prompts and unprepared requests fail before transport. Ordinary routes do not
+change. No remotely supplied rewrite script is executed.
+
+This is the compatibility layer only: it does **not** launch a Claude SDK worker,
+provide subscription access, enable API spending or install anything into Oqto.
+The owning worker is a separate eavs preview with isolated sessions and parked
+client-tool delivery; live inference/release qualification is still outstanding.
+Pi holds only its gateway virtual key, never a subscription credential. Do not
+configure the contract on Anthropic's public API endpoint.
+
+## Offline protocol integration
+
+The opt-in eavs `test-protocol-emulator` recipe runs this extension and real Pi
+codecs through an authenticated synthetic gateway into pinned `@emulators/ai`.
+It covers native tool loops, signature continuity, stream faults, cancellation and
+no-replay. Ordinary extension tests skip this fixture; no emulator dependency,
+scanner or service is installed into Pi. Gateway-qualified assistant IDs are
+mapped back only at native dispatch, without mutating transcript/tool identities.
+Emulator success is not subscription or real-runtime qualification.
+
 ## HTTP exceptions
 
 HTTP is denied by default, including localhost and tailnet addresses. For an
@@ -58,6 +85,12 @@ redirects and environment proxies stay disabled for both protocols.
 
 ## Models and lifecycle
 
+- Local runtime models use this same extension and catalog. The gateway observes
+  and explicitly publishes eligible loaded instances; Pi never scans ports, reads
+  runtime credentials or starts models. Existing metadata refresh adds/removes
+  instances, preserves their native IDs and unknown pricing, and refuses a withdrawn
+  selected model without choosing a replacement. Gateway peer projection remains
+  a separate delivery gate; this extension does not invent remote routes.
 - One stable Pi provider ID: `eavs`. One saved server/key at a time. Logging into
   another server replaces this connection; simultaneous multi-server profiles
   are deliberately not implemented. Model IDs are `<gateway-provider>/<model>`
@@ -106,7 +139,16 @@ redirects and environment proxies stay disabled for both protocols.
 - Supplied estimates must have finite nonnegative rates (explicit zero is valid).
   Malformed pricing/capabilities are skipped; an entirely invalid catalog is
   rejected. Estimates are **unverified**, not settlement. `/eavs-refresh` reports
-  accepted, omitted and unknown-price counts. No media/classifier discovery.
+  accepted, omitted and unknown-price counts. No media discovery.
+- An optional scoped `classifiers` list registers text-only System One models
+  separately from the chat picker. Discover them in codemode with
+  `await models.getAvailableOfType("classifier", "eavs")` and pass a returned
+  model and typed questions to `models.classify`. Model IDs follow the
+  gateway's admitted inventory, not this extension's version. Classifier
+  metadata is not restored from the chat disk cache; refresh it online.
+  Calls use the same scoped key, pinned gateway route and Pi codec, without
+  redirects, retries or direct provider fallback. A zero local cost is an
+  accounting placeholder, not a price guarantee.
 
 TLS certificate verification is explicit (even with ambient TLS disabling),
 redirects are refused, proxy environment variables are not used, and credentials
@@ -141,6 +183,21 @@ rejections the upstream's own error message is shown (`Upstream said: "..."`):
 extracted from a bounded body prefix, single-line, capped at 300 characters, with
 key-, bearer- and token-shaped values redacted. URLs, headers, raw bodies and raw
 SDK errors are never displayed.
+
+For Chat Completions, known native malformed-response/function-call or transport
+failure codes are surfaced even if the upstream reports ordinary `stop`. Exact
+native codes remain in `rawStopReason`; partial content, response IDs and usage
+are retained. Empty or reasoning-only normal stops instead report
+`EAVS_EMPTY_COMPLETION` / `EAVS_REASONING_ONLY_COMPLETION` when the native cause
+is unavailable; these are not claims that the model returned a malformed reply.
+Length checkpoints and cancellation keep their native behavior. These guards do
+not regenerate, switch routes, increase budgets or enable automatic continuation.
+Correct same-model provenance preserves opaque Gemini reasoning signatures on
+replay; it is not proof that every upstream malformed response is fixed.
+
+Run `just test-eavs` and `just check-eavs` for offline native-codec/agent-loop
+regressions and scoped lint/types. Installing changed files and then `/reload`
+(or a new session) is required; reloading a stale installed copy does not update it.
 
 When the gateway reports which reasoning efforts a model accepts (catalog
 `reasoning_efforts`, declared in EAVS or learned from upstream errors), Pi only
@@ -193,7 +250,20 @@ messages, credentials, response bodies or auth files.
 
 Tests use synthetic keys, mock native APIs, private temporary SDK credential/model
 stores and local HTTPS fixtures. OpenSSL is needed only for fixture certificates;
-no CA is installed globally. No inference network request is made, even to fixtures.
+no CA is installed globally.
+
+With a built EAVS binary, opt in to the System One end-to-end fixture:
+
+```bash
+EAVS_TEST_BINARY=/absolute/path/to/eavs node --import jiti/register --test pi-eavs/classifier-gateway.test.ts
+```
+
+It creates isolated temporary Pi/EAVS state, serves synthetic responses on
+loopback and drives Pi's actual codemode executor. It checks probe refresh,
+scope, revocation, exact wire paths and credentials, no redirect following, and
+reports warm p50/p95 for catalog, classification and codemode. These numbers
+are transport/runtime overhead only, not model inference latency. This fixture
+also accepts `EAVS_TEST_INSTALLED_SDK`.
 
 The installed SDK provides native `ApiKeyAuth.login`, secret/text prompts,
 provider-scoped credential `env`, `refreshModels`, and generation-checked

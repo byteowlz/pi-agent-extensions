@@ -1,5 +1,13 @@
 # pi-history-search
 
+Repo/session search privacy is controlled by `pi-private`'s `/private repo on|off`
+and `/private session on|off [session-id]`. Marked history is filtered from search,
+listings and direct reads, including existing indexes; no encryption is involved.
+History Search includes a read-only marker reader; it works without installing
+`pi-private`. Repository scope is the caller's actual repository, not a search
+filter. Hidden and missing sessions are indistinguishable to the search tools.
+This is search filtering, not encryption or shell isolation.
+
 Lets a pi agent **search its own session history** efficiently, via a SQLite
 FTS5 index and literal scans. `HistorySearch`, `HistoryRead`, `HistoryGrep`, and
 `HistoryBranches` let the
@@ -7,7 +15,8 @@ agent can recall earlier decisions, prior solutions, file paths, error messages,
 or what was already tried, instead of re-deriving them.
 
 Designed to integrate cleanly with [oqto](https://github.com/byteowlz/oqto) and
-to work just as well with plain pi. No external LLM / OpenRouter dependency.
+to work with plain Pi. Lexical search does not need a model. Optional decision
+ranking sends cards only for currently visible sessions to the configured endpoint.
 
 ## Responsiveness and process workers
 
@@ -58,12 +67,53 @@ natural-language queries use FTS candidates with all-role evidence selection.
 | `mode` | `auto` \| `grep` \| `exact` \| `regex` \| `fts` | Default `auto`; `grep` forces literal-first routing. `exact` is case-sensitive literal-only; `regex` forces a JS regex. |
 | `maxTotalChars` | integer | Serialized JSON budget, default 3000 (1000–60000). |
 | `verbose` | boolean | Include branch metadata within the same budget. |
+| `decide` | boolean | Rerank candidate sessions with the configured decision model and return a calibrated match probability per hit. Falls back to lexical order with a warning when the model is unavailable. |
 
 Returns a JSON envelope with `attempts`, `truncated`, filters, limitations, and
 `hits`. Each hit has a title, timestamp, `sessionId`, and one ≤300-character
 snippet with `role`, `msgIndex`, and `matchPosition`. Expand in one call:
 `HistoryRead{sessionId, around: msgIndex, matchPosition}`. Positions are UTF-16
 character offsets in extracted message text; message ordinals are not JSONL lines.
+
+### Decision-model recall (`decide: true`)
+
+A memory-style description ("the session where we worked out why X happens") has
+little lexical overlap with the session that answers it. With `decide: true`, the
+same candidates become session cards (title, project, date, term-dense snippets)
+and a decision model scores each one over the TypeSafe System One wire
+(`POST /v1/systemone`), which hosted Jev and local dcsnmkr engines
+(`vllm-sr/d3-lite`, EG2) both speak. `hstry find` uses the same question schema,
+so both surfaces rank with the same calibration.
+
+Each hit then carries `decision: {probability, strength, evidenceIndex,
+evidenceProbability, evidence}` and the envelope carries `decision: {model,
+degraded, belowThreshold}`, with `decision:<model>` in `attempts`. Sessions below
+`minProbability` are withheld; if none reaches it, the best candidate is still
+returned with a warning, because a report must not read as "this session does not
+exist". A model that is disabled, unreachable, unauthorized or too slow leaves
+lexical order intact, sets `degraded`, and adds a warning.
+
+```json
+{
+  "decision": {
+    "enabled": true,
+    "endpoint": "http://127.0.0.1:8010",
+    "model": "",
+    "token": "env:HSTRY_DECISION_TOKEN",
+    "timeoutMs": 8000,
+    "candidates": 10,
+    "snippets": 3,
+    "snippetChars": 300,
+    "minProbability": 0.2
+  }
+}
+```
+
+`model` empty means the id is discovered from `GET /v1/models`. `token` accepts a
+literal, `env:NAME`, or `file:/path`; `HSTRY_DECISION_ENDPOINT` and
+`HSTRY_DECISION_TOKEN` override it. Probabilities are the model's own, not
+calibrated against your corpus, and are not comparable across engines or model
+ids. Decision recall judges evidence; it never authorizes an action.
 
 FTS considers up to 20 candidate sessions per project and 192 passage positions
 per message. Exact/grep bypass stale indexes. Completeness is always `unknown`:

@@ -30,7 +30,16 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { pruneCards, readSessionCards, seedSessionCards, storeStats, writeSessionCard } from "./card-store.js";
 import { appendRecord, buildRecord, shouldRecord } from "./dataset.js";
 import { type DecisionClientConfig, DecisionError, classify, demoteLowConfidence } from "./decision-client.js";
-import { type ToolUse, type TurnDigest, deriveScope, extractText, localProjectHints, renderState, toolDetail } from "./digest.js";
+import {
+	type ToolUse,
+	type TurnDigest,
+	type TurnError,
+	deriveScope,
+	extractText,
+	localProjectHints,
+	renderState,
+	toolDetail,
+} from "./digest.js";
 import {
 	type AnswerMap,
 	type ProjectCandidate,
@@ -298,6 +307,7 @@ export default function piTurnClassify(pi: ExtensionAPI): void {
 		}
 
 		const answers: AnswerMap = demoteLowConfidence(result.answers, questions, config.confidenceFloor);
+		const branch = safe(() => ctx.sessionManager.getLeafId(), null);
 		const card: TurnCard = {
 			version: 1,
 			at: new Date().toISOString(),
@@ -308,9 +318,7 @@ export default function piTurnClassify(pi: ExtensionAPI): void {
 			cwd: digest.cwd,
 			scope: deriveScope(digest),
 			turn: startedTurn,
-			...(safe<string | undefined>(() => ctx.sessionManager.getLeafId(), undefined)
-				? { branch: safe<string | undefined>(() => ctx.sessionManager.getLeafId(), undefined) }
-				: {}),
+			...(branch ? { branch } : {}),
 			source: { api: result.api, model: result.model, endpoint: result.endpoint, ms: result.ms },
 			answers,
 			line: renderLine(answers, questions),

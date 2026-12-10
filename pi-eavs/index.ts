@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, readStoredCredential } from "@earendil-works/pi-coding-agent";
 import { serverAddress } from "./catalog.js";
+import { registerClientContracts } from "./client-contract.js";
 import { HttpPolicy } from "./http-policy.js";
 import { type CatalogSummary, type EavsOptions, eavsProvider } from "./provider.js";
 import { RefreshLoop } from "./refresh-loop.js";
@@ -106,6 +107,7 @@ export async function initializeEavs(
 		}
 	}
 	pi.registerProvider(provider);
+	registerClientContracts(pi);
 	pi.on("session_start", async (_event, ctx) => {
 		context = ctx;
 		try {
@@ -123,7 +125,7 @@ export async function initializeEavs(
 		loop.stop();
 	});
 	pi.registerCommand("eavs-refresh", {
-		description: "Refresh EAVS scoped chat metadata; no probe or inference",
+		description: "Refresh EAVS scoped inference metadata; no probe or inference",
 		async handler(args, ctx) {
 			if (args.trim()) {
 				ctx.ui.notify("EAVS refresh accepts no arguments. Use /login to change the connection.", "warning");
@@ -143,8 +145,8 @@ export async function initializeEavs(
 					: outcome.failed
 						? `EAVS metadata refresh failed. ${outcome.diagnostic ?? diagnostic(undefined)} No inference attempted.`
 						: summary
-							? `EAVS metadata refreshed: ${summary.models} models; omitted ${summary.skipped} with invalid pricing or capabilities. ${summary.unknownPricing} models have unknown pricing (zero local accounting placeholders, not verified free). Gateway authorization and budgets still apply.`
-							: "EAVS chat metadata refreshed; empty scope has no models. Prices are unverified estimates.",
+							? `EAVS metadata refreshed: ${summary.models} chat models, ${summary.classifiers} classifiers; omitted ${summary.skipped} with invalid pricing or capabilities. ${summary.unknownPricing} models have unknown pricing (zero local accounting placeholders, not verified free). Gateway authorization and budgets still apply.`
+							: "EAVS inference metadata refreshed; empty scope has no models. Prices are unverified estimates.",
 				outcome.failed || !outcome.configured || (summary?.skipped ?? 0) > 0 ? "warning" : "info"
 			);
 		},

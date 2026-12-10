@@ -71,7 +71,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
 	Editor,
 	type EditorTheme,
@@ -86,10 +86,16 @@ import {
 import { Type } from "typebox";
 import { buildSubagentSessionName, stripReadableIdSuffix } from "../pi-auto-rename/index.js";
 import { STATUS_QUERY, type StatusQuery } from "../pi-introspection/contributions.js";
-import { openTmuxSide, resolveRoute } from "./backend.js";
+import type { PolicyApplyOperation, PolicyApplyResult } from "../runtime-interactions/interaction-port.js";
+import { PrivateUiFlow } from "../runtime-interactions/private-ui-flow.js";
+import type { PrivateUiEvents } from "../runtime-interactions/private-ui.js";
+import type { RuntimePermissionPolicy } from "../runtime-interactions/protocol/runtime-interactions/v1/RuntimePermissionPolicy.js";
+import { serveSubagentPolicy } from "../runtime-interactions/subagent-policy.js";
+import { openTmuxSide, resolveRoute, subagentSshEnvArgs } from "./backend.js";
 import {
 	CAPTAIN_ENTRY_TYPE,
 	type CaptainClaim,
+	type ProjectSession,
 	clearClaim,
 	formatCaptainStatus,
 	judgeClaim,
@@ -100,11 +106,31 @@ import {
 	summarizeCaptain,
 	writeClaim,
 } from "./captain.js";
+import { type WorkPhase, type WorkSnapshot, continuationStatus, pendingWake } from "./continuation.js";
+import {
+	type Delegation,
+	createLaunchDelegation,
+	isNativeSessionId,
+	parseDelegation,
+	writeRelationProjection,
+} from "./delegation.js";
+import { herdrKinds, nativeHandoffArgs, resolveHandoffLaunchModel } from "./handoff-target.js";
+import { registerHandoff } from "./handoff.js";
 import { isLiveSession, shouldReconnect } from "./lifecycle.js";
 import { fitEntries, fitText } from "./output-budget.js";
 import { subagentOutputSchema, subagentResult } from "./output.js";
 import { allowedBy } from "./policy.js";
 import { forkBoundaryMessage, sideLaunch } from "./side-launch.js";
+import { type SpawnDecision, relaySpawnApproval } from "./spawn-relay.js";
+import {
+	type PolicyInputs,
+	type PolicyValues,
+	acceptedKinds,
+	applyChanges,
+	project,
+	revision,
+	widenings,
+} from "./subagent-policy.js";
 import { subagentTaskPrompt } from "./subagent-prompt.js";
 
 /** A named subagent profile: model allowlist plus optional mode/cap/kind. */
@@ -467,12 +493,15 @@ interface TrackedSubagent {
 	label: string;
 	cwd: string;
 	spawnedAt: number;
-	status?: string; // last observed herdr status (idle/working/blocked/done/unknown)
+	status?: string; // observed lifecycle, including waiting while a continuation is pending
+	awaitingContinuation?: boolean; // wake removal alone is not completion
 	done?: boolean; // observed done; completion notification sent
 	notified?: boolean; // completion notification dispatched
 	gone?: boolean; // tab closed / agent no longer listed
 	endedAt?: number; // when the agent finished or was closed
 	outcome?: SubagentOutcome; // durable terminal state (done/closed/error/unknown)
+	/** Original launch receipt: confirmed native parent/child Session ids. */
+	delegation?: Delegation;
 }
 
 interface SubagentHistoryEntry {
@@ -488,10 +517,13 @@ interface SubagentHistoryEntry {
 	statusFinal?: string;
 	workspaceId?: string;
 	agentAddress?: string; // AGENT_CTX_AGENT_ADDRESS provenance
+	/** Original launch receipt, carried through to the finished ledger. */
+	delegation?: Delegation;
 }
 
 interface SessionState {
 	sessionId: string;
+	work?: WorkSnapshot;
 	allowMode?: AllowMode;
 	autoDecision?: AutoDecision;
 	confirmTimeoutMs?: number;
@@ -511,7 +543,9 @@ interface SessionState {
 	forceLoadout?: string;
 }
 
+const workInstance = randomUUID();
 let currentSessionId: string | null = null;
+let currentSessionFile: string | null = null;
 let currentState: SessionState | null = null;
 let notifyTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -531,6 +565,7 @@ function stateFilePath(sessionId: string): string {
 function loadSessionState(ctx: ExtensionContext): void {
 	const id = sessionIdOf(ctx);
 	currentSessionId = id;
+	currentSessionFile = sessionFileOf(ctx);
 	if (!id) {
 		currentState = { sessionId: "ephemeral", subagents: {} };
 		return;
@@ -541,7 +576,8 @@ function loadSessionState(ctx: ExtensionContext): void {
 			currentState = {
 				sessionId: id,
 				...(raw as object),
-				subagents: (raw.subagents as Record<string, TrackedSubagent>) ?? {},
+				subagents: sanitizeTrackedDelegations((raw.subagents as Record<string, TrackedSubagent>) ?? {}),
+				...(Array.isArray(raw.history) ? { history: raw.history.map(sanitizeHistoryDelegation) } : {}),
 			};
 			return;
 		}
@@ -559,17 +595,87 @@ function persistState(): void {
 	} catch {
 		// non-fatal
 	}
+	projectRelations();
+}
+
+function publishOwnWork(phase: WorkPhase): void {
+	if (!currentState || !currentSessionId || !isNativeSessionId(currentSessionId)) return;
+	currentState.work = { version: 1, sessionId: currentSessionId, instance: workInstance, pid: process.pid, phase };
+	persistState();
 }
 
 function ensureSessionState(ctx: ExtensionContext): void {
 	const id = sessionIdOf(ctx);
 	if (!currentState || currentSessionId !== id) loadSessionState(ctx);
+	else currentSessionFile = currentSessionFile ?? sessionFileOf(ctx);
 }
 
 function trackSubagent(ctx: ExtensionContext, t: TrackedSubagent): void {
 	ensureSessionState(ctx);
 	if (currentState) currentState.subagents[t.name] = t;
 	persistState();
+}
+
+/** The Session file Pi is persisting for this process, if it exists yet. */
+function sessionFileOf(ctx: ExtensionContext): string | null {
+	try {
+		return ctx.sessionManager.getSessionFile() ?? null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * A persisted delegation object is only kept when it still validates; a legacy
+ * record has none, and a malformed one is dropped rather than trusted. Neither
+ * case invents an edge or rewrites a different Session's author.
+ */
+function sanitizeTrackedDelegations(tracked: Record<string, TrackedSubagent>): Record<string, TrackedSubagent> {
+	const clean: Record<string, TrackedSubagent> = {};
+	for (const [name, record] of Object.entries(tracked)) {
+		const delegation = record?.delegation ? parseDelegation(record.delegation) : undefined;
+		clean[name] = delegation ? { ...record, delegation } : { ...record, delegation: undefined };
+	}
+	return clean;
+}
+
+function sanitizeHistoryDelegation(entry: SubagentHistoryEntry): SubagentHistoryEntry {
+	const delegation = entry?.delegation ? parseDelegation(entry.delegation) : undefined;
+	return { ...entry, delegation };
+}
+
+/** Every confirmed delegation edge this Session owns, from tracking and history. */
+function sessionDelegations(): Delegation[] {
+	const edges: Delegation[] = [];
+	for (const record of Object.values(currentState?.subagents ?? {})) {
+		const edge = record?.delegation ? parseDelegation(record.delegation) : undefined;
+		if (edge) edges.push(edge);
+	}
+	for (const entry of currentState?.history ?? []) {
+		const edge = entry?.delegation ? parseDelegation(entry.delegation) : undefined;
+		if (edge) edges.push(edge);
+	}
+	return edges;
+}
+
+/**
+ * Refresh the optional identity-only projection beside this Session's exact
+ * JSONL. Never writes when the parent file is unknown or does not carry this
+ * Session's id, so a projection cannot describe another Session, and never
+ * reads anything besides its own canonical ledger.
+ */
+let projectionIssue: string | null = null;
+
+function projectRelations(): void {
+	if (!currentSessionId || !currentSessionFile) return;
+	const result = writeRelationProjection({
+		sessionFile: currentSessionFile,
+		parentSessionId: currentSessionId,
+		relations: sessionDelegations(),
+	});
+	// Failures are never swallowed: the operator sees them, and any successful
+	// outcome (written, removed, empty, unchanged) clears a previous warning.
+	projectionIssue = result.ok ? null : `delegation projection ${result.reason}: ${result.path ?? "no path"}`;
 }
 
 /** Hard upper bound for how long any spawn confirmation may wait. */
@@ -631,6 +737,22 @@ export function isPaneBusyError(err: unknown): boolean {
 	const e = err as Error & { stderr?: string; message?: string };
 	const text = `${e.message ?? ""}\n${e.stderr ?? ""}`;
 	return /agent_pane_busy/.test(text);
+}
+
+/**
+ * Exact launch confirmation: herdr must report the agent name we asked for, and
+ * a returned pane id must be the pane we targeted. A missing, malformed, empty
+ * or differently-identified response is NOT a confirmation - it is an unknown
+ * outcome, so no spawned claim and no delegation edge may follow from it.
+ */
+export function isConfirmedAgentStart(response: unknown, expectedName: string, expectedPaneId: string): boolean {
+	if (!response || typeof response !== "object") return false;
+	const envelope = response as { error?: unknown; result?: { agent?: { name?: unknown; pane_id?: unknown } } };
+	if (envelope.error) return false;
+	const agent = envelope.result?.agent;
+	if (!agent || agent.name !== expectedName) return false;
+	if (typeof agent.pane_id === "string" && agent.pane_id !== expectedPaneId) return false;
+	return true;
 }
 
 const AGENT_START_ATTEMPTS = 4;
@@ -737,13 +859,19 @@ function ensureSessionAllowlist(config: SubagentConfig): string[] {
 // --- Subagent lifecycle (count, monitor, notify) -----------------------
 
 async function fetchAgentStatusMap(): Promise<Map<string, string>> {
+	const state = currentState;
 	const res = await herdr(["agent", "list"]);
-	const agents: unknown[] = Array.isArray(res?.result?.agents) ? res.result.agents : [];
+	if (!Array.isArray(res?.result?.agents)) throw new Error("Herdr status inventory unavailable");
+	const agents: unknown[] = res.result.agents;
 	const map = new Map<string, string>();
 	for (const a of agents) {
 		if (!a || typeof a !== "object") continue;
 		const { name, agent_status } = a as { name?: unknown; agent_status?: unknown };
-		if (typeof name === "string") map.set(name, typeof agent_status === "string" ? agent_status : "");
+		if (typeof name === "string")
+			map.set(
+				name,
+				continuationStatus(typeof agent_status === "string" ? agent_status : "", state?.subagents[name], state?.sessionId ?? "")
+			);
 	}
 	return map;
 }
@@ -755,12 +883,14 @@ async function fetchAgentStatusMap(): Promise<Map<string, string>> {
  */
 async function countSubagents(): Promise<number> {
 	if (!currentState) return 0;
-	const names = Object.keys(currentState.subagents);
+	const state = currentState;
+	const names = Object.keys(state.subagents);
 	if (names.length === 0) return 0;
 	const statuses = await fetchAgentStatusMap();
+	if (currentState !== state) return 0;
 	let active = 0;
 	for (const name of names) {
-		const t = currentState.subagents[name];
+		const t = state.subagents[name];
 		if (t.gone) continue;
 		const status = statuses.get(name);
 		if (status === undefined) continue; // not listed -> not occupying the cap
@@ -781,69 +911,54 @@ function stopNotifyTimer(): void {
 	}
 }
 
-function startNotifyTimer(pi: ExtensionAPI, ctx: ExtensionContext): void {
+function startNotifyTimer(ctx: ExtensionContext): void {
 	if (notifyTimer) return;
 	if (!hasPendingSubagents()) return;
-	notifyTimer = setInterval(() => {
-		void pollSubagents(pi, ctx);
-	}, POLL_INTERVAL_MS);
+	notifyTimer = setInterval(() => pollSubagents(ctx), POLL_INTERVAL_MS);
 }
 
-export function notifyFinished(pi: ExtensionAPI, ctx: ExtensionContext, t: TrackedSubagent): void {
-	const detail = [
-		`Subagent ${t.name} (${t.label}) has FINISHED its task.`,
-		"",
-		`  model: ${t.model}`,
-		`  cwd:   ${t.cwd}`,
-		"",
-		`Read its output: herdr agent read ${t.name} --source recent-unwrapped --format text`,
-		`Or just ask for it: herdr agent read ${t.name} --source recent-unwrapped --format text`,
-	].join("\n");
+export function notifyFinished(ctx: Pick<ExtensionContext, "ui">, t: Pick<TrackedSubagent, "name" | "label">): void {
+	const name = fitText(t.name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim(), 64);
+	const label = typeof t.label === "string" ? fitText(t.label.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim(), 120) : "";
+	const source = label ? `${label} (${name})` : name;
 	try {
-		// Steer: a finished subagent is actionable right now, so inject it into the
-		// running turn instead of queueing it behind the current work.
-		pi.sendUserMessage(detail, { deliverAs: "steer" });
+		ctx.ui.notify(`Subagent · ${source} — finished. See /subagent history.`, "info");
 	} catch {
-		// no session to inject into (print/RPC mode)
-	}
-	try {
-		ctx.ui.notify(`Subagent ${t.name} finished its task.`, "info");
-	} catch {
-		// ignore
+		// An unavailable notification surface must not prevent history recording.
 	}
 }
 
-async function pollSubagents(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+function applySubagentStatus(ctx: ExtensionContext, t: TrackedSubagent, status: string | undefined): boolean {
+	if (t.done || t.gone) return false;
+	if (status === undefined) {
+		t.gone = true;
+		recordOutcome(t, "closed", { statusFinal: t.status });
+		return true;
+	}
+	const changed = status !== t.status;
+	t.status = status;
+	if (status !== "done") return changed;
+	t.done = true;
+	t.notified = true;
+	notifyFinished(ctx, t);
+	recordOutcome(t, "done", { statusFinal: status });
+	return true;
+}
+
+async function pollSubagents(ctx: ExtensionContext): Promise<void> {
 	if (!isInHerdr()) return;
 	if (!currentState) return;
+	const state = currentState;
 	let statuses: Map<string, string>;
 	try {
 		statuses = await fetchAgentStatusMap();
 	} catch {
 		return; // transient: herdr unavailable
 	}
+	if (currentState !== state || ctx.sessionManager.getSessionId() !== state.sessionId) return;
 	let changed = false;
-	for (const name of Object.keys(currentState.subagents)) {
-		const t = currentState.subagents[name];
-		if (t.done || t.gone) continue;
-		const status = statuses.get(name);
-		if (status === undefined) {
-			t.gone = true;
-			changed = true;
-			recordOutcome(t, "closed", { statusFinal: t.status });
-			continue;
-		}
-		if (status !== t.status) {
-			t.status = status;
-			changed = true;
-		}
-		if (status === "done") {
-			t.done = true;
-			t.notified = true;
-			changed = true;
-			notifyFinished(pi, ctx, t);
-			recordOutcome(t, "done", { statusFinal: status });
-		}
+	for (const name of Object.keys(state.subagents)) {
+		if (applySubagentStatus(ctx, state.subagents[name], statuses.get(name))) changed = true;
 	}
 	if (changed) persistState();
 	if (!hasPendingSubagents()) stopNotifyTimer();
@@ -937,6 +1052,8 @@ function recordOutcome(
 		statusFinal: extra.statusFinal ?? t.status,
 		workspaceId: extra.workspaceId,
 		agentAddress: provenance().agentAddress,
+		// Carried through verbatim: the original launch receipt is never reauthored.
+		...(t.delegation ? { delegation: t.delegation } : {}),
 	};
 	appendDurableHistory(entry);
 	const hist = ensureSessionHistory();
@@ -1184,8 +1301,6 @@ const SubagentToolParamsSchema = Type.Object({
 
 // --- Confirmation with per-session allow mode -------------------------
 
-type SpawnDecision = { ok: boolean; model?: string };
-
 /**
  * Confirmation modal for subagent spawns (non-auto allow modes): shows the
  * spawn detail, a live countdown (whenever a deadline is armed), and three
@@ -1424,7 +1539,8 @@ export async function approveSpawn(
 	ctx: ExtensionContext,
 	config: SubagentConfig,
 	detail: string,
-	modelEditable: boolean
+	modelEditable: boolean,
+	events?: PrivateUiEvents
 ): Promise<SpawnDecision> {
 	const mode = sessionAllowMode(config);
 	if (mode === "auto") return { ok: true };
@@ -1446,9 +1562,25 @@ export async function approveSpawn(
 		return { ok: confirmed === true };
 	}
 	if (ctx.mode !== "tui") return { ok: false };
-	if (mode === "confirm") return spawnConfirm(ctx, detail, boundedWait, false, modelEditable, ctx.signal);
-	const decision = sessionAutoDecision(config);
-	return spawnConfirm(ctx, detail, boundedWait, decision === "allow", modelEditable, ctx.signal);
+	const onTimeoutAllow = mode !== "confirm" && sessionAutoDecision(config) === "allow";
+	// A protected choice (owner 2026-12-06): the client holding input can answer it and the
+	// bridge lists it as waiting; the terminal modal stays the local presenter.
+	return relaySpawnApproval({
+		events,
+		signal: ctx.signal ?? new AbortController().signal,
+		detail,
+		waitMs: boundedWait,
+		onTimeoutAllow,
+		local: (signal, remaining) =>
+			spawnConfirm(
+				ctx,
+				detail,
+				remaining,
+				onTimeoutAllow,
+				modelEditable,
+				AbortSignal.any([signal, ...(ctx.signal ? [ctx.signal] : [])])
+			),
+	});
 }
 
 // --- Model / provider picker with loadouts ----------------------------
@@ -2473,7 +2605,7 @@ async function resetSubagent(ctx: ExtensionContext, token: string, instruction?:
 		await herdr(["agent", "prompt", t.name, subagentTaskPrompt(instruction, { label: t.label })]);
 		t.status = "working";
 		persistState();
-		startNotifyTimer(piRef, ctx);
+		startNotifyTimer(ctx);
 		ctx.ui.notify(`Reset ${t.name} and re-prompted it.`, "info");
 	} else {
 		ctx.ui.notify(`Reset ${t.name} to idle; it can take a new task.`, "info");
@@ -2492,8 +2624,179 @@ function piNotify(ctx: ExtensionContext, text: string): void {
 
 let piRef: ExtensionAPI;
 
+// --- Subagent settings as runtime policy (owner 2026-12-07, Subagents panel) ---
+
+/** The last live context, for effects (closing a subagent) requested by a remote client. */
+let policyCtx: ExtensionContext | undefined;
+
+function policyInputs(): PolicyInputs {
+	const config = loadConfig();
+	const session: PolicyValues = {
+		allowMode: sessionAllowMode(config),
+		autoDecision: sessionAutoDecision(config),
+		allowedModels: effectiveAllowlist(config).patterns,
+		allowedKinds: sessionAllowedKinds(config),
+		maxSubagents: sessionMaxSubagents(config),
+		confirmTimeoutMs: sessionConfirmTimeout(config),
+	};
+	const defaults: PolicyValues = {
+		allowMode: config.allowMode,
+		autoDecision: config.autoDecision,
+		allowedModels: config.allowedModels,
+		allowedKinds: config.allowedKinds,
+		maxSubagents: config.maxSubagents,
+		confirmTimeoutMs: normalizeConfirmTimeoutMs(config.confirmTimeoutMs),
+	};
+	const names = new Set<string>([
+		...Object.keys(currentState?.loadouts ?? {}),
+		...(sessionAllowGlobalLoadouts() ? Object.keys(config.loadouts ?? {}) : []),
+	]);
+	const loadouts = [...names]
+		.map((name) => ({ name, def: resolveLoadout(name, config) }))
+		.filter((entry): entry is { name: string; def: PresetLoadout } => entry.def !== undefined)
+		.map(({ name, def }) => ({ name, models: [...def.models], allowMode: def.mode ?? null }));
+	const subagents = Object.values(currentState?.subagents ?? {})
+		.filter((t) => !t.gone)
+		.sort((a, b) => b.spawnedAt - a.spawnedAt)
+		.map((t) => ({
+			name: t.name,
+			label: t.label,
+			kind: t.kind ?? "pi",
+			model: t.model,
+			state: t.done
+				? ("finished" as const)
+				: t.status === "working"
+					? ("working" as const)
+					: t.status
+						? ("idle" as const)
+						: ("unknown" as const),
+			startedAtMs: Number.isFinite(t.spawnedAt) ? t.spawnedAt : null,
+		}));
+	return { generation: workInstance, enabled: config.enabled, session, defaults, loadouts, subagents };
+}
+
+/** Herdr's supported kinds, read once a minute at most; undefined when Herdr cannot say. */
+let herdrKindCache: { at: number; kinds: string[] | undefined } | undefined;
+async function installedKinds(): Promise<string[] | undefined> {
+	if (herdrKindCache && Date.now() - herdrKindCache.at < 60_000) return herdrKindCache.kinds;
+	let kinds: string[] | undefined;
+	try {
+		kinds = herdrKinds(await herdrRaw(["agent", "start", "--help"], { timeout: 3000 }));
+	} catch {
+		kinds = undefined;
+	}
+	herdrKindCache = { at: Date.now(), kinds };
+	return kinds;
+}
+
+async function readPolicy(): Promise<RuntimePermissionPolicy> {
+	return project({ ...policyInputs(), installedKinds: await installedKinds() });
+}
+
+/** A widening waiting for the human; one at a time. */
+let policyConfirmation: PrivateUiFlow | undefined;
+
+/**
+ * Revisioned write. Tightening applies now. A widening starts a protected confirmation and
+ * returns the unchanged policy at once (the Runner's effect deadline is seconds, the human
+ * may take a minute); it applies only on Allow and only if the settings did not move.
+ */
+async function applyPolicy(operation: PolicyApplyOperation): Promise<PolicyApplyResult> {
+	const inputs = policyInputs();
+	if (operation.expected.generation !== inputs.generation) return { kind: "rejected", code: "stale_generation" };
+	if (operation.expected.revision !== revision(inputs)) return { kind: "rejected", code: "stale_revision" };
+	const scoped = operation.scope === "defaults" ? inputs.defaults : inputs.session;
+	const tracked = inputs.subagents.map((subagent) => subagent.name);
+	const result = applyChanges(
+		inputs.enabled,
+		scoped,
+		operation.changes,
+		inputs.loadouts,
+		tracked,
+		acceptedKinds(await installedKinds())
+	);
+	if (result.kind === "rejected") return result;
+	const wider = widenings({ enabled: inputs.enabled, values: scoped }, { enabled: result.enabled, values: result.values });
+	if (wider.length === 0) {
+		const applied = await commitPolicy(operation.scope, inputs, result);
+		return applied ?? { kind: "ok", policy: await readPolicy() };
+	}
+	if (policyConfirmation) return { kind: "rejected", code: "policy_denied" };
+	const flow = new PrivateUiFlow(piRef.events);
+	policyConfirmation = flow;
+	const where = operation.scope === "defaults" ? "for new Sessions" : "for this Session";
+	void flow
+		.ask(
+			{
+				kind: "choice",
+				title: "Allow subagents more room?",
+				message: `Change subagent settings ${where}: ${wider.join("; ")}.`.slice(0, 2000),
+				timeoutMs: 60_000,
+				options: [
+					{ id: "allow", label: "Allow this change" },
+					{ id: "deny", label: "Keep the current settings" },
+				],
+			},
+			async () => ({ kind: "unavailable" })
+		)
+		.then(async (answer) => {
+			// The settings must not have moved while the human was asked.
+			if (answer.kind !== "choice" || answer.id !== "allow") return;
+			const now = policyInputs();
+			if (now.generation !== inputs.generation || revision(now) !== operation.expected.revision) return;
+			await commitPolicy(operation.scope, now, result);
+		})
+		.catch(() => undefined)
+		.finally(() => {
+			flow.close();
+			if (policyConfirmation === flow) policyConfirmation = undefined;
+		});
+	return { kind: "ok", policy: await readPolicy() };
+}
+
+/** Persist an accepted change; a failed close is the only refusal here. */
+async function commitPolicy(
+	scope: PolicyApplyOperation["scope"],
+	inputs: PolicyInputs,
+	result: Extract<ReturnType<typeof applyChanges>, { kind: "ok" }>
+): Promise<PolicyApplyResult | undefined> {
+	const config = loadConfig();
+	config.enabled = result.enabled;
+	const v = result.values;
+	if (scope === "defaults") {
+		Object.assign(config, {
+			allowMode: v.allowMode,
+			autoDecision: v.autoDecision,
+			allowedModels: v.allowedModels,
+			allowedKinds: v.allowedKinds,
+			maxSubagents: v.maxSubagents,
+			confirmTimeoutMs: v.confirmTimeoutMs,
+		});
+	} else {
+		if (!currentState) currentState = { sessionId: "ephemeral", subagents: {} };
+		const before = inputs.session;
+		if (v.allowMode !== before.allowMode) currentState.allowMode = v.allowMode;
+		if (v.autoDecision !== before.autoDecision) currentState.autoDecision = v.autoDecision;
+		if (v.maxSubagents !== before.maxSubagents) currentState.maxSubagents = v.maxSubagents;
+		if (v.confirmTimeoutMs !== before.confirmTimeoutMs) currentState.confirmTimeoutMs = v.confirmTimeoutMs;
+		if (JSON.stringify(v.allowedKinds) !== JSON.stringify(before.allowedKinds)) currentState.allowedKinds = [...v.allowedKinds];
+		if (JSON.stringify(v.allowedModels) !== JSON.stringify(before.allowedModels)) {
+			clearForceLoadout();
+			currentState.allowlist = [...v.allowedModels];
+		}
+		persistState();
+	}
+	saveConfig(config);
+	for (const name of result.close) {
+		if (!policyCtx) return { kind: "rejected", code: "engine_failure" };
+		await closeSubagent(policyCtx, name);
+	}
+	return undefined;
+}
+
 export default function sessionTools(pi: ExtensionAPI) {
 	piRef = pi;
+	serveSubagentPolicy(pi.events, { read: readPolicy, apply: applyPolicy });
 	let unsubscribeStatus: (() => void) | undefined;
 	let observedSettings: string | undefined;
 	let observedSession: string | undefined;
@@ -2533,6 +2836,15 @@ export default function sessionTools(pi: ExtensionAPI) {
 			: undefined;
 	};
 
+	pi.on("agent_start", (_event, ctx) => {
+		if (currentSessionId === ctx.sessionManager.getSessionId()) publishOwnWork("working");
+	});
+	pi.on("agent_settled", (event, ctx) => {
+		if (currentSessionId !== ctx.sessionManager.getSessionId()) return;
+		const aborted = event && "aborted" in event && event.aborted === true;
+		publishOwnWork(aborted ? "unknown" : pendingWake(currentSessionId) === false ? "settled" : "waiting");
+	});
+
 	pi.on("before_agent_start", async (_event, ctx) => {
 		ensureSessionState(ctx);
 		const message = settingsChange(ctx);
@@ -2545,15 +2857,17 @@ export default function sessionTools(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		policyCtx = ctx;
 		stopNotifyTimer();
 		try {
 			loadSessionState(ctx);
+			publishOwnWork(pendingWake(ctx.sessionManager.getSessionId()) === false ? "unknown" : "waiting");
 		} catch {
 			// ignore
 		}
 		// Single-shot print/json sessions must not retain event-loop handles.
 		if (isLiveSession(ctx.hasUI, ctx.mode)) {
-			startNotifyTimer(pi, ctx);
+			startNotifyTimer(ctx);
 			startEventSubscriber(pi);
 		}
 		observedSettings = undefined;
@@ -2578,6 +2892,7 @@ export default function sessionTools(pi: ExtensionAPI) {
 				(async () => {
 					const route = await resolveRoute(process.env, undefined, query.signal);
 					if (currentState?.sessionId !== sessionId) throw new Error("Session changed during status query");
+					const captain = captainSummary(ctx);
 					return {
 						id: "pi-session-tools",
 						version: 1 as const,
@@ -2592,7 +2907,9 @@ export default function sessionTools(pi: ExtensionAPI) {
 							// Project captain: this session's claim for its cwd, if any. No
 							// liveness probe here (a status query must stay cheap); the claim is
 							// reported as recorded, /captain verifies it.
-							captain: captainSummary(ctx),
+							captainClaimed: captain.claimed,
+							captainSelf: captain.self,
+							captainSessionId: captain.sessionId ?? null,
 						},
 					};
 				})()
@@ -2601,6 +2918,7 @@ export default function sessionTools(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		publishOwnWork("stopped");
 		publishCaptainStatus(undefined);
 		stopNotifyTimer();
 		stopEventSubscriber();
@@ -2608,7 +2926,7 @@ export default function sessionTools(pi: ExtensionAPI) {
 		unsubscribeStatus = undefined;
 	});
 
-	pi.registerTool({
+	const subagentTool = {
 		name: "subagent",
 		label: "Subagent",
 		description:
@@ -2623,15 +2941,19 @@ export default function sessionTools(pi: ExtensionAPI) {
 			params: SubagentToolParams,
 			_signal,
 			_onUpdate,
-			ctx
+			ctx,
+			handoff?: { assertTarget: () => void; model?: string; kind: string; yolo: boolean; sourceContinues: boolean }
 		): Promise<import("@earendil-works/pi-coding-agent").AgentToolResult<unknown>> {
 			const action = params.action ?? "spawn";
+			const independent = handoff?.sourceContinues === true;
 			const sessionId = ctx.sessionManager.getSessionId();
 			let partialEffects = false;
 			let partialChild: { name: string; paneId: string; tabId?: string; model: string; kind: string; label: string } | undefined;
 			let didStart = false;
+			let startConfirmed = false;
 			const assertActive = () => {
 				_signal?.throwIfAborted();
+				handoff?.assertTarget();
 				if (currentState?.sessionId !== sessionId || ctx.sessionManager.getSessionId() !== sessionId)
 					throw new Error("Subagent session changed; retry in the current session");
 			};
@@ -2703,10 +3025,16 @@ export default function sessionTools(pi: ExtensionAPI) {
 					return { content: [{ type: "text", text: "Error: 'task' is required to spawn." }], details: { spawned: false } };
 				}
 
-				const kind = params.kind ?? catalog.policy?.defaultKind ?? "pi";
+				const kind = handoff?.kind ?? params.kind ?? catalog.policy?.defaultKind ?? "pi";
 				let model = params.model;
 
-				if (params.loadout) {
+				if (handoff) {
+					// A manual continuation uses its command-pinned CLI/model intent,
+					// not delegation policy or public parameter overrides. The intent is fenced.
+					model = await resolveHandoffLaunchModel(kind, handoff.model, ctx.model, () =>
+						herdrRaw(["agent", "start", "--help"], { timeout: 3000 })
+					);
+				} else if (params.loadout) {
 					const ids = new Set(resolveLoadoutModelIds(catalog, params.loadout));
 					const kinds = new Set(resolveLoadoutKinds(catalog, params.loadout));
 					if (!model) model = `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
@@ -2767,20 +3095,26 @@ export default function sessionTools(pi: ExtensionAPI) {
 				if (!route.workspaceId)
 					throw new Error("Cannot determine spawning pane's workspace; refusing focused-workspace fallback.");
 				const workspaceId = route.workspaceId;
+				const parentSessionId = sessionIdOf(ctx);
 				const sessionId = randomUUID();
 				const title = params.tabLabel ?? (params.task.replace(/\s+/g, " ").slice(0, 80).trim() || "Subagent");
-				const label = buildSubagentSessionName(title, sessionId, cwd);
+				const baseLabel = buildSubagentSessionName(title, sessionId, cwd);
+				const label = handoff ? baseLabel.replace(/^\[sub\]/, "[handoff]") : baseLabel;
 				const tabLabel = config.tabLabelStyle === "session" ? label : stripReadableIdSuffix(label);
 				const detail = `Tab: ${tabLabel}\nKind: ${kind}\nModel: ${model}\nCwd: ${cwd}\n\nTask:\n${params.task.slice(0, 400)}${params.task.length > 400 ? "\n…" : ""}`;
 				assertActive();
-				const approval = await approveSpawn({ ...ctx, signal: _signal ?? ctx.signal }, config, detail, kind === "pi");
+				// Only the internal, live request-bound handoff callback carries the
+				// user's /handoff authorization. Public subagent params cannot set it.
+				const approval: SpawnDecision = handoff
+					? { ok: true }
+					: await approveSpawn({ ...ctx, signal: _signal ?? ctx.signal }, config, detail, kind === "pi", pi.events);
 				assertActive();
 				if (!approval.ok) {
 					return { content: [{ type: "text", text: "Spawn cancelled by the user." }], details: { spawned: false } };
 				}
 				if (approval.model) model = approval.model;
 
-				const name = randomName();
+				const name = independent ? `handoff-${sessionId.slice(0, 8)}` : randomName();
 				let paneId: string | undefined;
 				let tabId: string | undefined;
 				let startRes: { error?: unknown; result?: { agent?: { name?: string } } } | undefined;
@@ -2793,7 +3127,18 @@ export default function sessionTools(pi: ExtensionAPI) {
 					// Once dispatched, a lost response cannot establish effects:none.
 					partialEffects = true;
 					const tabRes = await herdr(
-						["tab", "create", "--workspace", workspaceId, "--label", tabLabel, "--cwd", cwd, "--no-focus"],
+						[
+							"tab",
+							"create",
+							"--workspace",
+							workspaceId,
+							"--label",
+							tabLabel,
+							"--cwd",
+							cwd,
+							"--no-focus",
+							...subagentSshEnvArgs(),
+						],
 						{ signal: _signal }
 					);
 					paneId = tabRes?.result?.root_pane?.pane_id;
@@ -2810,7 +3155,10 @@ export default function sessionTools(pi: ExtensionAPI) {
 					// A fresh root pane is only startable once its shell sits at its
 					// interactive prompt; herdr rejects too-early attempts with
 					// agent_pane_busy. startAgentWithRetry absorbs that race.
-					const startArgs = kind === "pi" ? ["--", "--model", model, "--session-id", sessionId, "--name", label] : [];
+					const startArgs =
+						kind === "pi"
+							? ["--", "--model", model, "--session-id", sessionId, "--name", label]
+							: nativeHandoffArgs(handoff?.model, kind, handoff?.yolo);
 					assertActive();
 					partialChild = { name, paneId, tabId, model, kind, label };
 					startRes = await startAgentWithRetry(
@@ -2818,7 +3166,8 @@ export default function sessionTools(pi: ExtensionAPI) {
 						AGENT_START_ATTEMPTS,
 						{ signal: _signal, assertActive }
 					);
-					didStart = !startRes?.error && Boolean(startRes?.result?.agent?.name);
+					startConfirmed = isConfirmedAgentStart(startRes, name, paneId);
+					didStart = startConfirmed;
 				} catch (err) {
 					const e = err as Error & { stderr?: string };
 					const detail = e?.stderr?.trim() || e?.message || "unknown error";
@@ -2827,41 +3176,60 @@ export default function sessionTools(pi: ExtensionAPI) {
 						details: { spawned: false },
 					};
 				}
-				if (!paneId || startRes?.error || !startRes?.result?.agent?.name) {
+				if (!paneId || !startConfirmed) {
 					return {
 						content: [
-							{ type: "text", text: `Error: herdr agent start failed. Response: ${JSON.stringify(startRes).slice(0, 500)}` },
+							{
+								type: "text",
+								text: `Error: herdr agent start was not confirmed for ${name} on ${paneId}; the spawned Session is unknown, not started. Response: ${JSON.stringify(startRes).slice(0, 500)}`,
+							},
 						],
 						details: { spawned: false },
 					};
 				}
 
 				assertActive();
-				trackSubagent(ctx, { name, paneId, tabId, model, kind, label, cwd, spawnedAt: Date.now(), status: "idle" });
+				if (!independent) {
+					// Only tracked Pi launches get a native delegation edge from confirmed IDs.
+					const delegation = kind === "pi" ? createLaunchDelegation(parentSessionId, sessionId, Date.now()) : undefined;
+					trackSubagent(ctx, {
+						name,
+						paneId,
+						tabId,
+						model,
+						kind,
+						label,
+						cwd,
+						spawnedAt: Date.now(),
+						status: "idle",
+						...(delegation ? { delegation } : {}),
+					});
+				}
 
 				assertActive();
-				const promptRes = await herdr(["agent", "prompt", name, subagentTaskPrompt(params.task, { label })], {
-					signal: _signal,
-				});
-				const promptOk = !promptRes?.error;
-				startNotifyTimer(pi, ctx);
+				const taskPrompt = handoff ? params.task : subagentTaskPrompt(params.task, { label });
+				const promptRes = await herdr(["agent", "prompt", name, taskPrompt], { signal: _signal });
+				const promptOk = !promptRes?.error && (!handoff || promptRes?.result?.type === "agent_prompted");
+				if (!independent) startNotifyTimer(ctx);
+				const subject = independent ? "Independent session" : "Subagent";
 				if (!promptOk) {
 					return {
 						content: [
 							{
 								type: "text",
-								text: `Subagent started but prompt submit reported an error (${JSON.stringify(promptRes).slice(0, 300)}). It may still be idle; read it via: herdr agent read ${name}`,
+								text: `${subject} started but prompt submit reported an error (${JSON.stringify(promptRes).slice(0, 300)}). It may still be idle; read it via: herdr agent read ${name}`,
 							},
 						],
 						details: { spawned: true, promptSubmitted: false, name, tabId, paneId, kind, model },
 					};
 				}
 
+				const started = independent ? "Independent session started" : "Subagent spawned";
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Subagent spawned and task submitted.\n\n  session: ${label}\n  agent: ${name}\n  kind: ${kind}\n  model: ${model}\n  tab:  ${tabId}\n  pane: ${paneId}\n  cwd:  ${cwd}\n\nYou will be notified here automatically when it finishes.\nMonitor: herdr agent read ${name} --format text\nWait:   herdr agent wait ${name} --until idle`,
+							text: `${started} and task submitted.\n\n  session: ${label}\n  agent: ${name}\n  kind: ${kind}\n  model: ${model}\n  tab:  ${tabId}\n  pane: ${paneId}\n  cwd:  ${cwd}${independent ? "" : `\n\nYou will be notified here automatically when it finishes.\nMonitor: herdr agent read ${name} --format text\nWait:   herdr agent wait ${name} --until idle`}`,
 						},
 					],
 					details: { spawned: true, promptSubmitted: true, name, tabId, paneId, kind, model },
@@ -2894,6 +3262,26 @@ export default function sessionTools(pi: ExtensionAPI) {
 				});
 			}
 		},
+	} satisfies ToolDefinition<typeof SubagentToolParamsSchema>;
+	pi.registerTool(subagentTool);
+	registerHandoff(pi, {
+		preflight: async (ctx, mode, model, kind = "pi") => {
+			if (mode === "current_tab") return; // normal Pi session replacement, no child spawn
+			const route = await resolveRoute(process.env);
+			if (!route.ready || route.owner !== "herdr")
+				throw new Error(`Handoff requires the existing Herdr spawn backend: ${route.reason}`);
+			if (!loadConfig().enabled) throw new Error("Spawning is disabled. Run /subagent on before /handoff.");
+			await resolveHandoffLaunchModel(kind, model, ctx.model, () => herdrRaw(["agent", "start", "--help"], { timeout: 3000 }));
+			ensureSessionState(ctx);
+		},
+		spawn: (params, ctx, signal, assertTarget) =>
+			subagentTool.execute(`handoff-${randomUUID()}`, params, signal, undefined, ctx, {
+				assertTarget,
+				model: params.model,
+				kind: params.kind,
+				yolo: params.yolo,
+				sourceContinues: params.sourceContinues,
+			}),
 	});
 
 	// ---- /subagent command: config + per-session settings + status ----
@@ -3262,7 +3650,8 @@ export default function sessionTools(pi: ExtensionAPI) {
 			const ended = t.endedAt ? ` · ended ${new Date(t.endedAt).toISOString().slice(0, 19).replace("T", " ")}` : "";
 			return `${t.name}  [${state}]  ${t.label}  (${t.model})${ended}`;
 		});
-		ctx.ui.notify(`Subagents spawned by this session:\n${lines.join("\n")}`, "info");
+		const issue = projectionIssue ? `\n\nWARNING: ${projectionIssue}` : "";
+		ctx.ui.notify(`Subagents spawned by this session:\n${lines.join("\n")}${issue}`, "info");
 	}
 
 	// ---- /subagent history: durable record of finished/closed subagents ----

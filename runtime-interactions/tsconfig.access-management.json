@@ -1,0 +1,11 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "noEmit": true },
+  "include": [
+    "access-management.ts", "private-ui-flow.ts",
+    "../pi-ssh-key/index.ts", "../pi-ssh-key/access-management.ts", "../pi-ssh-key/access-metadata.ts",
+    "../pi-sudo/index.ts", "../pi-sudo/access-management.ts",
+    "../pi-kyz/index.ts", "../pi-kyz/access-management.ts"
+  ],
+  "exclude": ["node_modules", "**/node_modules", "../archive/**"]
+}

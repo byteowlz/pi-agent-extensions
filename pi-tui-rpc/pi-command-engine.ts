@@ -38,6 +38,8 @@ export interface BuiltinPiCommand {
 	name: string;
 	description: string;
 	argumentHint?: string;
+	/** Source-owned bounded JSON Schema for argument suggestions. Never inferred from text. */
+	argumentSchema?: unknown;
 }
 
 /** Host surface; the bridge supplies the real Pi bindings. */
@@ -49,8 +51,13 @@ export interface PiCommandHost {
 	newOperationId(): string;
 	/** Optional first-party builtin catalog + typed-operation dispatcher. */
 	builtins?(): BuiltinPiCommand[];
-	dispatchBuiltin?(name: string, args: string): "handled" | "queued" | "started" | "unsupported";
+	dispatchBuiltin?(
+		name: string,
+		args: string
+	): "handled" | "queued" | "started" | "unsupported" | Promise<"handled" | "queued" | "started" | "unsupported">;
 	isStreaming?(): boolean;
+	/** True when the last listing left out or cut entries; coverage is then partial. */
+	incomplete?(): boolean;
 	/** Source-owned continuity epoch; the catalog generation is derived from it. */
 	runtimeGeneration(): string;
 }
@@ -64,14 +71,15 @@ function descriptor(
 	invocation: string,
 	description: string | null,
 	origin: RegisteredPiCommand["source"] | "builtin",
-	availability: RuntimeCommandDescriptor["availability"]
+	availability: RuntimeCommandDescriptor["availability"],
+	argumentSchema?: unknown
 ): RuntimeCommandDescriptor {
 	return {
 		commandId,
 		invocation,
 		description,
 		origin,
-		arguments: { kind: "raw_string" },
+		arguments: argumentSchema ? { kind: "json_schema", schema: argumentSchema as never } : { kind: "raw_string" },
 		availability,
 		requiredInteractions: [],
 	};
@@ -94,7 +102,8 @@ export function createPiCommandEngine(host: PiCommandHost) {
 				`/${command.name}`,
 				command.argumentHint ? `${command.description} (${command.argumentHint})` : command.description,
 				"builtin",
-				host.dispatchBuiltin ? { state: "available" } : { state: "unavailable", reason: "unsupported_operation" }
+				host.dispatchBuiltin ? { state: "available" } : { state: "unavailable", reason: "unsupported_operation" },
+				command.argumentSchema
 			)
 		);
 		return [...registered, ...builtins].sort((a, b) => a.commandId.localeCompare(b.commandId));
@@ -109,7 +118,7 @@ export function createPiCommandEngine(host: PiCommandHost) {
 		const commands = descriptors();
 		return {
 			generation: generationOf(commands),
-			coverage: host.builtins ? "full" : "registered_only",
+			coverage: host.incomplete?.() ? "partial" : host.builtins ? "full" : "registered_only",
 			commands,
 		};
 	};
@@ -136,7 +145,7 @@ export function createPiCommandEngine(host: PiCommandHost) {
 		const name = command.commandId.slice(command.commandId.indexOf(":") + 1);
 		if (command.origin === "builtin") {
 			if (!host.dispatchBuiltin) return reject("engine_failure");
-			const result = host.dispatchBuiltin(name, operation.args);
+			const result = await host.dispatchBuiltin(name, operation.args);
 			if (result === "unsupported") return reject("engine_failure");
 			return { operationId: operationId(), commandId: operation.commandId, disposition: result, rejection: null };
 		}

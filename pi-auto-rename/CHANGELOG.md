@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.4
+
+- Strip the leading shared-workspace `@sender: Name` line from the title query
+  before truncation, endpoint/registry requests and deterministic fallback.
+  Automatic naming and regeneration use the message topic; stored prompts,
+  inline sender mentions and subsequent message lines remain unchanged.
+- Skip topic generation for sender metadata without any message text.
+
 ## 1.6.3
 
 - Export `stripReadableIdSuffix` so consumers (pi-session-tools Herdr tab

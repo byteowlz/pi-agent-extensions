@@ -1,0 +1,57 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ProtectedReceipt",
+  "description": "Value-free lifecycle result. Never attach an answer, command output or grant.",
+  "type": "object",
+  "required": [
+    "generation",
+    "outcome",
+    "presentationId",
+    "requestId",
+    "version"
+  ],
+  "properties": {
+    "generation": {
+      "$ref": "#/definitions/RuntimeId"
+    },
+    "outcome": {
+      "$ref": "#/definitions/ProtectedOutcome"
+    },
+    "presentationId": {
+      "$ref": "#/definitions/RuntimeId"
+    },
+    "requestId": {
+      "$ref": "#/definitions/RuntimeId"
+    },
+    "version": {
+      "$ref": "#/definitions/RuntimeVersion"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "ProtectedOutcome": {
+      "description": "Handoff outcome only; accepted does not mean the domain operation completed.",
+      "type": "string",
+      "enum": [
+        "accepted",
+        "cancelled",
+        "expired",
+        "unavailable",
+        "uncertain"
+      ]
+    },
+    "RuntimeId": {
+      "description": "Opaque source-issued identity. Names, timestamps and visible order are not IDs.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "RuntimeVersion": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1.0,
+      "minimum": 1.0
+    }
+  }
+}

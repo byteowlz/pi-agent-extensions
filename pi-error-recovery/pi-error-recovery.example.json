@@ -1,11 +1,21 @@
 {
+  "$schema": "./pi-error-recovery.schema.json",
   "enabled": true,
   "maxRetries": 3,
   "retryMessage": "continue",
   "debug": false,
+  "timedRecovery": true,
+  "maxWaitMs": 86400000,
   "handlers": {
     "thinkingLevel": true,
     "imageInput": true,
     "genericParameter": true
+  },
+  "advisor": {
+    "enabled": false,
+    "provider": "eavs-d3",
+    "model": "vllm-sr/d3-lite",
+    "minProbability": 0.9,
+    "timeoutMs": 1500
   }
 }

@@ -13,7 +13,7 @@
     "pi-durable-workflow": { "workflow": "implemented" },
     "pi-env-ctx": {},
     "pi-error-recovery": {},
-    "pi-session-tools": { "subagent": "implemented" },
+    "pi-session-tools": { "subagent": "implemented", "handoff": "implemented" },
     "pi-history-search": { "HistorySearch": "implemented", "HistoryBranches": "implemented", "HistoryRead": "implemented", "HistoryGrep": "implemented" },
     "pi-introspection": { "self_reflection": "implemented" },
     "pi-kyz": { "bash": "host-schema-preserving-wrapper" },

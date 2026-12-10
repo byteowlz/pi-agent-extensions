@@ -38,7 +38,7 @@ import assert from 'node:assert/strict';import fs from 'node:fs';import path fro
 import extension from ${JSON.stringify(resolve("pi-session-tools/index.ts"))};
 import {buildSubagentSessionName,stripReadableIdSuffix} from ${JSON.stringify(resolve("pi-auto-rename/index.ts"))};
 const handlers=new Map(),tools=new Map();
-const pi={on:(n,h)=>handlers.set(n,h),registerTool:t=>tools.set(t.name,t),registerCommand:()=>{},registerShortcut:()=>{},sendMessage:()=>{},events:{on:()=>()=>{}}};
+const pi={on:(n,h)=>{const previous=handlers.get(n);handlers.set(n,async(...args)=>{await previous?.(...args);return h(...args)});},registerTool:t=>tools.set(t.name,t),registerCommand:()=>{},registerShortcut:()=>{},sendMessage:()=>{},events:{on:()=>()=>{}}};
 fs.mkdirSync(path.join(process.env.HOME,'.pi/agent'),{recursive:true});
 fs.writeFileSync(path.join(process.env.HOME,'.pi/agent/subagent-config.json'),JSON.stringify({enabled:true,allowMode:'auto',maxSubagents:0}));
 const ctx={mode:'print',hasUI:false,cwd:process.env.HOME,signal:new AbortController().signal,

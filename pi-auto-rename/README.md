@@ -2,6 +2,11 @@
 
 Automatically generates descriptive session names based on the first user query, making it easier to find and resume sessions later.
 
+In shared workspaces, the leading `@sender: Name` attribution line is excluded
+from title generation before query truncation. The original message is unchanged;
+inline sender mentions and later lines remain part of the query. This also applies
+to regeneration and deterministic fallback. Metadata-only prompts are not titled.
+
 ## Features
 
 - **Automatic naming**: Generates a session name as soon as the first prompt is sent

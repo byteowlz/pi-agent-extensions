@@ -79,10 +79,19 @@ export function createLease(callbacks: LeaseCallbacks): Lease {
 	};
 }
 
+/** Raw typing reclaims input before submission; terminal query/focus replies do not. Not person authentication. */
+export function shouldReclaimInput(data: string): boolean {
+	if (!data) return false;
+	if (!data.startsWith("\x1b")) return true;
+	const body = data.slice(1);
+	if (/^\[(?:\d+;\d+R|\?\d+(?:;\d+)*[cu]|>?\d+(?:;\d+)*c|[IO])$/.test(body)) return false;
+	return !((body.startsWith("]10;") || body.startsWith("]11;")) && (body.endsWith("\x07") || body.endsWith("\x1b\\")));
+}
+
 /**
  * Whether a remote input request needs the terminal to confirm. The socket is
- * private to this OS user, and any terminal keystroke takes input back at once,
- * so requests are granted by default. PI_TUI_RPC_LEASE_CONFIRM=1 asks the terminal
+ * private to this OS user, and terminal typing takes input back at once, so
+ * requests are granted by default. PI_TUI_RPC_LEASE_CONFIRM=1 asks the terminal
  * (for shared terminals); with no terminal to ask, that setting refuses.
  */
 export function takeoverDecision(env: Record<string, string | undefined>, canAsk: boolean): "grant" | "ask" | "refuse" {

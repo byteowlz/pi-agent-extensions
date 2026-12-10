@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import type { VisibilityCaller } from "./visibility-context.js";
 import type { WorkerMethods } from "./worker-entry.js";
 
 type Job = {
@@ -7,6 +8,7 @@ type Job = {
 	args: unknown[];
 	signal?: AbortSignal;
 	timeoutMs: number;
+	caller: VisibilityCaller;
 	resolve: (value: unknown) => void;
 	reject: (error: Error) => void;
 	detach: () => void;
@@ -16,6 +18,11 @@ const MAX_BYTES = 2 * 1024 * 1024;
 export class HistoryWorker {
 	private queue: Job[] = [];
 	private active = new Set<() => void>();
+	private caller: VisibilityCaller = { cwd: process.cwd(), sessionId: null };
+
+	setCaller(caller: VisibilityCaller): void {
+		this.caller = { ...caller };
+	}
 
 	call<K extends keyof WorkerMethods>(
 		method: K,
@@ -32,6 +39,7 @@ export class HistoryWorker {
 				args,
 				signal,
 				timeoutMs,
+				caller: { ...this.caller },
 				resolve: resolve as (value: unknown) => void,
 				reject,
 				detach: () => {
@@ -73,7 +81,7 @@ export class HistoryWorker {
 		job.detach();
 		let payload: string;
 		try {
-			payload = JSON.stringify({ method: job.method, args: job.args });
+			payload = JSON.stringify({ method: job.method, args: job.args, caller: job.caller });
 		} catch {
 			job.reject(new Error("History request cannot be serialized"));
 			return;

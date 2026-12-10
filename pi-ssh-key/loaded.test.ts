@@ -46,24 +46,22 @@ test.skipIf(!hasAgent || !hasKeygen)(
 		const previous = process.env.SSH_AUTH_SOCK;
 		try {
 			for (const key of [loadedKey, otherKey]) {
-				const generated = spawnSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-q", "-f", key], { encoding: "utf8" });
+				const generated = spawnSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-C", "synthetic-fixture", "-q", "-f", key], {
+					encoding: "utf8",
+				});
 				if (generated.status !== 0) throw new Error(generated.stderr);
 			}
 			const added = spawnSync("ssh-add", [loadedKey], { encoding: "utf8", env: { ...process.env, SSH_AUTH_SOCK: socket } });
 			if (added.status !== 0) throw new Error(added.stderr);
 			process.env.SSH_AUTH_SOCK = socket;
 
-			// Screen after typing the full "loaded" query.
-			const queryScreen = (await pickerScreens(root, Array.from("loaded"))).at(-1) ?? "";
-			expect(queryScreen).toContain("1 loaded");
-			const loadedLine = queryScreen.split("\n").find((line) => line.includes("loaded_key")) ?? "";
-			expect(loadedLine).toContain("[loaded]");
-			// Typing "loaded" filters to the loaded key only.
-			expect(queryScreen).toContain("loaded_key");
-			expect(queryScreen).not.toContain("other_key");
-
-			// Unfiltered: the other key is visible and has no badge.
+			// Badge state is independent of fuzzy matching. Search also includes the
+			// full temporary path, so "loaded" can legitimately match either row.
+			// The separate picker tests retain query/selection coverage.
 			const plain = (await pickerScreens(root, ["\u007f"])).at(-1) ?? "";
+			expect(plain).toContain("1 loaded");
+			const loadedLine = plain.split("\n").find((line) => line.includes("loaded_key")) ?? "";
+			expect(loadedLine).toContain("[loaded]");
 			const otherLine = plain.split("\n").find((line) => line.includes("other_key")) ?? "";
 			expect(otherLine).toBeTruthy();
 			expect(otherLine).not.toContain("[loaded]");

@@ -1,3 +1,7 @@
 .trx/issues.jsonl text eol=lf merge=union
 .trx/events.jsonl text eol=lf merge=union
 .trx/verifications.jsonl text eol=lf merge=union
+
+# Preserve the canonical generated licence bytes, including Markdown hard breaks.
+runtime-interactions/protocol/protected-prompts/v1/LICENSE whitespace=-blank-at-eol
+runtime-interactions/protocol/access-management/v1/LICENSE whitespace=-blank-at-eol

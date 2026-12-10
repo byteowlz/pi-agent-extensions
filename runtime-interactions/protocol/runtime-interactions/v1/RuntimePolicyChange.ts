@@ -6,4 +6,4 @@ import type { RuntimeRevision } from "./RuntimeRevision";
 /**
  * Separate owner-authorized policy write; never carried in an answer payload.
  */
-export type RuntimePolicyChange = { "setting": "allow_mode", "value": RuntimeAllowMode } | { "setting": "auto_decision", "value": RuntimeAutoDecision } | { "setting": "allowed_models", "value": Array<string> } | { "setting": "allowed_kinds", "value": Array<string> } | { "setting": "max_subagents", "value": number } | { "setting": "confirm_timeout_ms", "value": RuntimeRevision };
+export type RuntimePolicyChange = { "setting": "allow_mode", "value": RuntimeAllowMode } | { "setting": "auto_decision", "value": RuntimeAutoDecision } | { "setting": "allowed_models", "value": Array<string> } | { "setting": "allowed_kinds", "value": Array<string> } | { "setting": "max_subagents", "value": number } | { "setting": "confirm_timeout_ms", "value": RuntimeRevision } | { "setting": "spawning_enabled", "value": boolean } | { "setting": "use_loadout", "value": string } | { "setting": "close_subagent", "value": string };

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "prompts": [
+    {"name":"secret","valid":true,"value":{"kind":"secret","title":"Protected entry","message":"Synthetic exact operation","timeoutMs":1000,"maxBytes":64}},
+    {"name":"choice","valid":true,"value":{"kind":"choice","title":"Approve","message":"Synthetic exact operation","timeoutMs":1000,"options":[{"id":"allow_once","label":"Allow once"},{"id":"deny","label":"Deny"}]}},
+    {"name":"unknown_kind","valid":false,"value":{"kind":"password","title":"Entry","message":"Synthetic","timeoutMs":1000,"maxBytes":64}},
+    {"name":"extra_value","valid":false,"value":{"kind":"secret","title":"Entry","message":"Synthetic","timeoutMs":1000,"maxBytes":64,"value":"synthetic-canary"}},
+    {"name":"control_metadata","valid":false,"value":{"kind":"secret","title":"a\u202eb","message":"Synthetic","timeoutMs":1000,"maxBytes":64}},
+    {"name":"long_deadline","valid":false,"value":{"kind":"secret","title":"Entry","message":"Synthetic","timeoutMs":120001,"maxBytes":64}},
+    {"name":"empty_choice","valid":false,"value":{"kind":"choice","title":"Approve","message":"Synthetic","timeoutMs":1000,"options":[]}},
+    {"name":"duplicate_choice","valid":false,"value":{"kind":"choice","title":"Approve","message":"Synthetic","timeoutMs":1000,"options":[{"id":"deny","label":"No"},{"id":"deny","label":"No again"}]}}
+  ],
+  "answers": [
+    {"name":"exact_secret","prompt":"secret","valid":true,"value":{"kind":"secret","value":"  exact whitespace  "}},
+    {"name":"cancel","prompt":"secret","valid":true,"value":{"kind":"cancel"}},
+    {"name":"unknown_choice","prompt":"choice","valid":false,"value":{"kind":"choice","id":"grant_everything"}},
+    {"name":"exact_choice","prompt":"choice","valid":true,"value":{"kind":"choice","id":"allow_once"}},
+    {"name":"wrong_kind","prompt":"choice","valid":false,"value":{"kind":"secret","value":"synthetic-canary"}},
+    {"name":"hidden_secret","prompt":"choice","valid":false,"value":{"kind":"choice","id":"deny","value":"synthetic-canary"}},
+    {"name":"hidden_cancel","prompt":"secret","valid":false,"value":{"kind":"cancel","value":"synthetic-canary"}},
+    {"name":"control_secret","prompt":"secret","valid":false,"value":{"kind":"secret","value":"a\nb"}},
+    {"name":"format_secret","prompt":"secret","valid":false,"value":{"kind":"secret","value":"a\u200bb"}},
+    {"name":"empty_secret","prompt":"secret","valid":false,"value":{"kind":"secret","value":""}}
+  ]
+}

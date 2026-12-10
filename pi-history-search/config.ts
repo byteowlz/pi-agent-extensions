@@ -40,6 +40,45 @@ export const DEFAULT_CONTEXT_GUARD: ContextGuardConfig = {
 	minResultChars: 4_000,
 };
 
+/**
+ * Decision-model rerank of session candidates ("the session where I did X").
+ * The wire is TypeSafe System One (`POST /v1/systemone`): hosted Jev or a local
+ * dcsnmkr engine (`vllm-sr/d3-lite`, EG2). Off by default; no request is made
+ * unless it is enabled here or per call with `decide: true`.
+ */
+export interface DecisionConfig {
+	/** Run the decision stage. */
+	enabled: boolean;
+	/** Base URL of a System One compatible service. */
+	endpoint: string;
+	/** Model id; empty discovers it from GET /v1/models. */
+	model: string;
+	/** Bearer token: literal, `env:NAME`, or `file:/path`. Null sends none. */
+	token: string | null;
+	/** Per-request timeout in milliseconds. */
+	timeoutMs: number;
+	/** Candidate sessions scored per search (1..32). */
+	candidates: number;
+	/** Evidence snippets per session card (1..6). */
+	snippets: number;
+	/** Maximum characters per snippet (80..1000). */
+	snippetChars: number;
+	/** Report threshold for the match probability. */
+	minProbability: number;
+}
+
+export const DEFAULT_DECISION: DecisionConfig = {
+	enabled: false,
+	endpoint: "http://127.0.0.1:8010",
+	model: "",
+	token: "env:HSTRY_DECISION_TOKEN",
+	timeoutMs: 8_000,
+	candidates: 10,
+	snippets: 3,
+	snippetChars: 300,
+	minProbability: 0.2,
+};
+
 export interface HistorySearchConfig {
 	/** Master switch. When false, the tools return a disabled notice. */
 	enabled: boolean;
@@ -65,6 +104,8 @@ export interface HistorySearchConfig {
 	branchAliases: Record<string, string>;
 	/** Context-overflow guard: truncate large results to fit the remaining context window. */
 	contextGuard: ContextGuardConfig;
+	/** Decision-model rerank of session candidates. */
+	decision: DecisionConfig;
 }
 
 const CONFIG_FILENAME = "history-search.json";
@@ -79,6 +120,7 @@ export const DEFAULT_CONFIG: HistorySearchConfig = {
 	excludeCurrentSession: true,
 	branchAliases: {},
 	contextGuard: DEFAULT_CONTEXT_GUARD,
+	decision: DEFAULT_DECISION,
 };
 
 /** Merge a partial user config onto the defaults, deep-merging nested objects (contextGuard). */
@@ -87,6 +129,7 @@ function mergeConfig(user: Partial<HistorySearchConfig>): HistorySearchConfig {
 		...DEFAULT_CONFIG,
 		...user,
 		contextGuard: { ...DEFAULT_CONTEXT_GUARD, ...(user.contextGuard ?? {}) },
+		decision: { ...DEFAULT_DECISION, ...(user.decision ?? {}) },
 	};
 }
 

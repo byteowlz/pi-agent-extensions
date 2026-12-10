@@ -491,9 +491,14 @@
         "allowedKinds",
         "allowedModels",
         "autoDecision",
+        "availableKinds",
         "confirmTimeoutMs",
         "cursor",
-        "maxSubagents"
+        "defaults",
+        "loadouts",
+        "maxSubagents",
+        "spawningEnabled",
+        "subagents"
       ],
       "properties": {
         "allowMode": {
@@ -514,16 +519,49 @@
         "autoDecision": {
           "$ref": "#/definitions/RuntimeAutoDecision"
         },
+        "availableKinds": {
+          "description": "Agent kinds this source can launch; `allowed_kinds` is a subset.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "confirmTimeoutMs": {
           "$ref": "#/definitions/RuntimeRevision"
         },
         "cursor": {
           "$ref": "#/definitions/RuntimeCursor"
         },
+        "defaults": {
+          "description": "What new Sessions start with; the fields above are this Session's effective values.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimePolicyValues"
+            }
+          ]
+        },
+        "loadouts": {
+          "description": "Saved named model sets the source can apply in one step.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimePolicyLoadout"
+          }
+        },
         "maxSubagents": {
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
+        },
+        "spawningEnabled": {
+          "description": "Machine-wide: whether this source may spawn subagents at all.",
+          "type": "boolean"
+        },
+        "subagents": {
+          "description": "Subagents this Session started that are still tracked, newest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeSubagent"
+          }
         }
       },
       "additionalProperties": false
@@ -699,6 +737,77 @@
         "rpc",
         "adapter"
       ]
+    },
+    "RuntimePolicyLoadout": {
+      "type": "object",
+      "required": [
+        "models",
+        "name"
+      ],
+      "properties": {
+        "allowMode": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuntimeAllowMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "models": {
+          "description": "Model patterns, for example `provider/*` or an exact `provider/model`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimePolicyValues": {
+      "description": "One scope's settings without the cursor (owner 2026-12-07 Subagents panel, oqto-8ky7).",
+      "type": "object",
+      "required": [
+        "allowMode",
+        "allowedKinds",
+        "allowedModels",
+        "autoDecision",
+        "confirmTimeoutMs",
+        "maxSubagents"
+      ],
+      "properties": {
+        "allowMode": {
+          "$ref": "#/definitions/RuntimeAllowMode"
+        },
+        "allowedKinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowedModels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "autoDecision": {
+          "$ref": "#/definitions/RuntimeAutoDecision"
+        },
+        "confirmTimeoutMs": {
+          "$ref": "#/definitions/RuntimeRevision"
+        },
+        "maxSubagents": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
     },
     "RuntimeQueueActionKind": {
       "type": "string",
@@ -1031,6 +1140,54 @@
         }
       },
       "additionalProperties": false
+    },
+    "RuntimeSubagent": {
+      "description": "A subagent as its parent's source tracks it. Presentation metadata, not a handle: closing names it through a revisioned `close_subagent` change.",
+      "type": "object",
+      "required": [
+        "kind",
+        "label",
+        "model",
+        "name",
+        "state"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "startedAtMs": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuntimeRevision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/definitions/RuntimeSubagentState"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeSubagentState": {
+      "type": "string",
+      "enum": [
+        "working",
+        "idle",
+        "finished",
+        "unknown"
+      ]
     },
     "RuntimeUnavailableReason": {
       "type": "string",

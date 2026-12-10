@@ -18,6 +18,7 @@ test("deferred startup captures cwd once and shutdown never accesses disposed co
 	let reads = 0;
 	const ctx = {
 		mode: "tui",
+		sessionManager: { getSessionId: () => "test" },
 		get cwd() {
 			if (disposed) throw new Error("disposed context accessed");
 			reads++;

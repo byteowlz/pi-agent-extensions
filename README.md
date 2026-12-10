@@ -38,7 +38,7 @@ extensions.
 | [pi-ssh-key](./pi-ssh-key/) | Session-scoped SSH keys |
 | [pi-ctx-limit](./pi-ctx-limit/) | Per-session context compaction threshold (`/ctx`) |
 | [pi-session-cwd](./pi-session-cwd/) | Move a session (and its session file) to another working directory (`/cwd`) |
-| [pi-schedule](./pi-schedule/) | Recurring in-session prompts (`/schedule`), session- or project-scoped |
+| [pi-schedule](./pi-schedule/) | Recurring prompts (`/schedule`) and timed in-session follow-ups (`/lazy`) |
 | [pi-last-question](./pi-last-question/) | Your last question above the prompt box (`ctrl+alt+q` expand, `ctrl+alt+j` insert) |
 | [pi-turn-classify](./pi-turn-classify/) | Classify each finished turn with a decision model (`/classify`) |
 | [turn labeler](./pi-turn-classify/labeler/) | Web UI to hand-label real turns (calibration corpus for the classifier) |
@@ -166,8 +166,8 @@ export default function (pi: ExtensionAPI) {
 `just check` is the enforceable gate: lint, the pinned `runtime-interactions`
 contract (SOURCE.json pin, manifest byte-identity for all 68 vendored files and
 the full shared corpus) and the tamper/stale-pin regressions. It also invokes
-Core's reusable consumer verifier when a Core checkout is available (sibling
-`../oqto` or `OQTO_CORE_DIR`). `just contract` runs only the contract check;
+Core's reusable consumer verifier when a Core checkout is available
+(`OQTO_CORE_DIR`, sibling `../oqto`, or `$HOME/oqto`). `just contract` runs only the contract check;
 `just check-all` adds repo-wide typecheck.
 
 Pre-commit: the tracked `.githooks/pre-commit` runs `just pre-commit`. Enable it

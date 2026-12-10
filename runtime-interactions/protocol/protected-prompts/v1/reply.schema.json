@@ -1,0 +1,103 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ProtectedReply",
+  "description": "Protected live transport only. No arbitrary command, namespace, owner or policy.",
+  "type": "object",
+  "required": [
+    "answer",
+    "generation",
+    "presentationId",
+    "requestId",
+    "version"
+  ],
+  "properties": {
+    "answer": {
+      "$ref": "#/definitions/ProtectedAnswer"
+    },
+    "generation": {
+      "$ref": "#/definitions/RuntimeId"
+    },
+    "presentationId": {
+      "$ref": "#/definitions/RuntimeId"
+    },
+    "requestId": {
+      "$ref": "#/definitions/RuntimeId"
+    },
+    "version": {
+      "$ref": "#/definitions/RuntimeVersion"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "ProtectedAnswer": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "secret"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "kind"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "choice"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "cancel"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RuntimeId": {
+      "description": "Opaque source-issued identity. Names, timestamps and visible order are not IDs.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "RuntimeVersion": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1.0,
+      "minimum": 1.0
+    }
+  }
+}

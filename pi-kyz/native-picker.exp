@@ -1,0 +1,116 @@
+#!/usr/bin/env expect
+# Synthetic whole-personal-vault picker, explicit alias/approval, no model request.
+log_user 0
+set timeout 30
+set binary [file normalize [lindex $argv 0]]
+set helper [file normalize [lindex $argv 1]]
+set fixture [file normalize [lindex $argv 2]]
+set bun [file normalize [lindex $argv 3]]
+set here [file dirname [info script]]
+set extension [file normalize [file join $here index.ts]]
+set root [exec mktemp -d]
+set trace [file join $root terminal.ansi]
+set passphrase "synthetic-helper-only-passphrase-82910423"
+set forbidden [list $passphrase "synthetic-selected-helper-token-782930" "synthetic-never-release-adjacent-field-843" "synthetic-picker-other-service-7142" "synthetic-picker-rotated-value-5842"]
+proc safe {text} {
+    global forbidden
+    foreach value $forbidden {set text [string map [list $value {[REDACTED]}] $text]}
+    regsub -all {\x1b\[[0-9;?<>]*[A-Za-z]} $text {} text
+    return [string range $text 0 5000]
+}
+proc await {pattern} {
+    expect {
+        -re $pattern {return}
+        timeout {
+            set diagnostic "<no buffered output>"
+            if {[info exists expect_out(buffer)]} {set diagnostic [safe $expect_out(buffer)]}
+            error "picker timed out ($pattern): $diagnostic"
+        }
+        eof {error "Pi exited during picker proof"}
+    }
+}
+proc scan {directory} {
+    global root helper forbidden
+    foreach path [glob -nocomplain -directory $directory * .*] {
+        if {[file tail $path] in {. ..}} {continue}
+        if {[file type $path] eq "link"} {
+            if {$path eq "$root/.cargo/bin/kyz-private-helper" && [file normalize [file readlink $path]] eq $helper} {continue}
+            error "unexpected fixture link"
+        }
+        if {[file isdirectory $path]} {scan $path;continue}
+        set h [open $path rb];set data [read $h];close $h
+        foreach value $forbidden {if {[string first $value $data]>=0} {error "private value appeared in native picker/history/disk artifacts"}}
+    }
+}
+set failed [catch {
+    exec $bun [file join $here native-picker-init.ts] $root $fixture $helper
+    log_file -a -noappend $trace
+    cd $root
+    spawn -noecho env -i PATH=$env(PATH) HOME=$root USER=fixture USERPROFILE=$root XDG_CONFIG_HOME=$root/config XDG_DATA_HOME=$root/data XDG_STATE_HOME=$root/state XDG_RUNTIME_DIR=$root/runtime TMPDIR=$root/tmp PI_CODING_AGENT_DIR=$root/agent TERM=xterm-256color LANG=en_US.UTF-8 $binary --provider fixture --model fixture --no-approve --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --session-dir $root/sessions -e $extension
+    await {fixture}
+    after 400
+    send -- "/kyz-add\r"
+    await {Unlock your kyz vault}
+    send -- "$passphrase\r"
+    await {Add a saved key}
+    send -- "vwt"
+    after 150
+    send -- "\r"
+    await {Environment variable name}
+    send -- "VENDOR_API_TOKEN\r"
+    await {Let the agent use VENDOR_API_TOKEN\?}
+    await {Allow for this session}
+    send -- "\r"
+    await {VENDOR_API_TOKEN added for this session}
+    set h [open $root/expected.sha256 r];set digest [read $h];close $h
+    send -- "!test \"\$(printf '%s' \"\$VENDOR_API_TOKEN\" | shasum -a 256 | cut -d' ' -f1)\" = \"$digest\" && printf 'picked_%s_ok' field\r"
+    await {picked_field_ok}
+    send -- "!printf '%s' \"\$VENDOR_API_TOKEN\"\r"
+    await {\[REDACTED\]}
+    # The same owner's brief custody avoids a second password; approval still repeats.
+    send -- "/kyz-add psv\r"
+    await {Add a saved key}
+    send -- "\r"
+    await {Environment variable name}
+    send -- "\r"
+    await {Let the agent use CREDENTIAL_KEY\?}
+    await {Don't allow access}
+    send -- "\x1b\[B\r"
+    await {No key was added}
+    send -- "!test -z \"\$CREDENTIAL_KEY\" && test -n \"\$VENDOR_API_TOKEN\" && printf 'denied_%s_absent' field\r"
+    await {denied_field_absent}
+    # The denied choice stays a draft; retry reopens it. closePicker dropped custody,
+    # so retry asks for the password again before the alias prompt.
+    send -- "/kyz-retry\r"
+    await {Unlock your kyz vault}
+    send -- "$passphrase\r"
+    await {Environment variable name}
+    send -- "\r"
+    await {Let the agent use CREDENTIAL_KEY\?}
+    await {Allow for this session}
+    send -- "\r"
+    await {CREDENTIAL_KEY added for this session}
+    send -- "!test -n \"\$CREDENTIAL_KEY\" && printf 'retry_%s_granted' field\r"
+    await {retry_field_granted}
+    send -- "/kyz-forget all\r"
+    await {Future injection stopped}
+    send -- "!test -z \"\$VENDOR_API_TOKEN\" && printf 'picker_%s_forgotten' grant\r"
+    await {picker_grant_forgotten}
+    send -- "\x04"
+    expect eof
+    set result [wait]
+    if {[lindex $result 3]!=0} {error "native Pi failed"}
+    log_file
+    scan $root
+    if {[info exists env(PI_KYZ_PICKER_EVIDENCE_DIR)]} {
+        file mkdir $env(PI_KYZ_PICKER_EVIDENCE_DIR)
+        file copy -force $trace [file join $env(PI_KYZ_PICKER_EVIDENCE_DIR) terminal.ansi]
+    }
+    puts "PASS: native all-service fuzzy field picker, alias, separate approval, draft retry with re-unlock and grant, denied field absent, shell redaction/forget, recursive canaries; no model/personal vault"
+} message]
+catch {log_file}
+if {$failed && [file exists $trace]} {set h [open $trace rb];puts stderr [safe [read $h]];close $h}
+catch {close}
+catch {wait}
+file delete -force $root
+if {$failed} {puts stderr "FAIL: [safe $message]";exit 1}

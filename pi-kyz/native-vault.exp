@@ -1,0 +1,131 @@
+#!/usr/bin/env expect
+# Actual Pi plus private RPC and encrypted kyz; synthetic isolated data only.
+log_user 0
+set timeout 35
+set binary [file normalize [lindex $argv 0]]
+set cli [file normalize [lindex $argv 1]]
+set helper [file normalize [lindex $argv 2]]
+set bun [file normalize [lindex $argv 3]]
+set presentation [lindex $argv 4]
+set here [file dirname [info script]]
+set extension [file normalize [file join $here index.ts]]
+set rpc [file normalize [file join $here .. pi-tui-rpc index.ts]]
+set driver [file normalize [file join $here native-vault-driver.ts]]
+set root [exec mktemp -d]
+set trace [file join $root terminal.ansi]
+set secret "native-rpc-vault-synthetic-token-614920"
+set passphrase "native-rpc-vault-synthetic-master-94218"
+file mkdir $root/agent
+set model [open $root/agent/models.json w]
+puts $model {{"providers":{"fixture":{"baseUrl":"http://127.0.0.1:1/v1","apiKey":"synthetic-not-a-credential","api":"openai-completions","models":[{"id":"fixture","name":"fixture","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":32000,"maxTokens":1000}]}}}}
+close $model
+proc safe {text} {
+    global secret passphrase
+    set text [string map [list $secret {[REDACTED]} $passphrase {[REDACTED]}] $text]
+    regsub -all {\x1b\[[0-9;?<>]*[A-Za-z]} $text {} text
+    return [string range $text 0 5000]
+}
+proc await {pattern} {
+    expect {
+        -re $pattern { return }
+        timeout { error "native encrypted flow timed out ($pattern): [safe $expect_out(buffer)]" }
+        eof { error "native Pi exited before expected encrypted-flow output" }
+    }
+}
+proc scan {directory} {
+    global root helper secret passphrase
+    foreach path [glob -nocomplain -directory $directory * .*] {
+        if {[file tail $path] in {. ..}} { continue }
+        if {[file type $path] eq "link"} {
+            if {$path eq "$root/.cargo/bin/kyz-private-helper" && [file normalize [file readlink $path]] eq $helper} { continue }
+            error "unexpected symlink in native encrypted fixture"
+        }
+        if {[file isdirectory $path]} { scan $path; continue }
+        set handle [open $path rb]; set bytes [read $handle]; close $handle
+        foreach value [list $secret $passphrase] { if {[string first $value $bytes] >= 0} { error "private value leaked into native/RPC/history/disk artifacts" } }
+    }
+}
+proc start_pi {} {
+    global spawn_id env root binary rpc extension
+    spawn -noecho env -i PATH=$env(PATH) HOME=$root USER=fixture USERPROFILE=$root XDG_CONFIG_HOME=$root/config XDG_DATA_HOME=$root/data XDG_STATE_HOME=$root/state XDG_RUNTIME_DIR=$root/runtime TMPDIR=$root/tmp PI_CODING_AGENT_DIR=$root/agent PI_TUI_RPC_SOCKET=$root/session.sock TERM=xterm-256color LANG=en_US.UTF-8 $binary --provider fixture --model fixture --no-approve --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --session-dir $root/sessions -e $rpc -e $extension
+    await {fixture}
+    after 500
+}
+proc stop_pi {} {
+    global spawn_id
+    send -- "\x04"
+    expect eof
+    set result [wait]
+    if {[lindex $result 3] != 0} { error "native Pi failed" }
+}
+proc tui_request {mode} {
+    global spawn_id secret passphrase
+    send -- "/kyz-set FIXTURE_API_KEY\r"
+    await {Use a saved key}
+    if {$mode eq "save"} { send -- "\x1b\[B"; after 30 }
+    send -- "\r"
+    await {Unlock your kyz vault}
+    send -- "$passphrase\r"
+    if {$mode eq "save"} { await {Save FIXTURE_API_KEY in kyz}; send -- "$secret\r" }
+    await {Let the agent use FIXTURE_API_KEY\?}
+    if {$mode eq "save"} { await {Your key is saved in kyz} }
+    await {Time left to answer}
+    await {Allow for this session}
+    send -- "\r"
+    await {Credential request: granted}
+}
+set failed [catch {
+    exec $bun $driver init $root $cli $helper
+    log_file -a -noappend $trace
+    cd $root
+    start_pi
+    if {$presentation eq "tui"} {
+        tui_request save
+        stop_pi
+        start_pi
+        send -- "!test -z \"\$FIXTURE_API_KEY\" && printf 'fresh_%s_no_grant' session\r"
+        await {fresh_session_no_grant}
+        tui_request reuse
+        set receipt "PASS: actual native TUI encrypted save, full Pi restart, no restored grant, separate unlock/reapproval and reuse without credential re-entry"
+    } else {
+    set driverpid [exec $bun $driver drive $root >$root/driver.log 2>$root/driver.err &]
+    set deadline [expr {[clock milliseconds] + 45000}]
+    while {![file exists $root/driver.exit]} {
+        if {[clock milliseconds] >= $deadline} { error "native shared-RPC driver deadline" }
+        expect { -timeout 1 -re {.+} {} timeout {} eof { error "Pi exited during shared-RPC proof" } }
+    }
+    set handle [open $root/driver.exit r]; set code [read $handle]; close $handle
+    if {$code ne "0"} { set handle [open $root/driver.err r]; set diagnostic [safe [read $handle]]; close $handle; error "shared-RPC driver failed: $diagnostic" }
+    set handle [open $root/driver.log r]; set receipt [read $handle]; close $handle
+    if {[string first "PASS: native Pi shared RPC" $receipt] < 0} { error "native shared-RPC proof missing" }
+    }
+    set handle [open $root/expected-token.sha256 r]; set digest [read $handle]; close $handle
+    send -- "!test \"\$(printf '%s' \"\$FIXTURE_API_KEY\" | shasum -a 256 | cut -d' ' -f1)\" = \"$digest\" && printf 'saved_%s_verified' value\r"
+    await {saved_value_verified}
+    send -- "!printf '%s' \"\$FIXTURE_API_KEY\"\r"
+    await {\[REDACTED\]}
+    send -- "/kyz-forget all\r"
+    await {Future injection stopped}
+    send -- "!test -z \"\$FIXTURE_API_KEY\" && printf 'credential_%s' absent\r"
+    await {credential_absent}
+    after 200
+    stop_pi
+    log_file
+    scan $root
+    if {[info exists env(PI_KYZ_NATIVE_EVIDENCE_DIR)]} {
+        set evidence $env(PI_KYZ_NATIVE_EVIDENCE_DIR)
+        file mkdir $evidence
+        set view [expr {$presentation eq "tui" ? "tui" : "rpc"}]
+        file copy -force $trace $evidence/$view-native.ansi
+        if {[file exists $root/server-metadata.json]} { file copy -force $root/server-metadata.json $evidence/$view-server-metadata.json }
+    }
+    puts "$receipt"
+    puts "PASS: actual native shell received stored credential, not vault passphrase; pre-display redaction, forget and recursive private-value scans; no model/provider request"
+} message]
+catch {log_file}
+if {$failed && [file exists $trace]} { set handle [open $trace rb]; puts stderr [safe [read $handle]]; close $handle }
+catch {close}
+catch {wait}
+if {$failed && [info exists driverpid] && ![file exists $root/driver.exit]} { catch {exec kill $driverpid} }
+file delete -force $root
+if {$failed} { puts stderr "FAIL: [safe $message]"; exit 1 }

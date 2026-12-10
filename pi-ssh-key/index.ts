@@ -38,7 +38,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
-	rmdirSync,
+	rmSync,
 	statSync,
 	unlinkSync,
 	writeFileSync,
@@ -48,7 +48,19 @@ import { basename, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key, fuzzyFilter, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { ACCESS_TTL_SECONDS, APPROVAL_TIMEOUT_SECONDS, findExistingGrant, withApprovalDeadline } from "./access-request.js";
+import { PrivateUiFlow, privatePromptText } from "../runtime-interactions/private-ui-flow.js";
+import { PRIVATE_CONTROL_EVENT, type PrivateControlCall } from "../runtime-interactions/private-ui.js";
+import { type KeyReference, type PreparedKeyLoad, sshManagement } from "./access-management.js";
+import { keyInventory, keyMaterial, keyStamp, publicIdentity, sshMachineInventory } from "./access-metadata.js";
+import {
+	ACCESS_TTL_SECONDS,
+	APPROVAL_TIMEOUT_SECONDS,
+	SSHApprovalError,
+	bindDialogAbort,
+	findExistingGrant,
+	sshAccessError,
+	withApprovalDeadline,
+} from "./access-request.js";
 import { probeAgent, socketIdentity } from "./agent-connection.js";
 
 // ---------------------------------------------------------------------------
@@ -96,6 +108,7 @@ interface LoadedKey {
 	fingerprint?: string;
 	protected: boolean;
 	passphrase?: string; // in-memory only, cleared on unload/shutdown
+	publicIdentity?: string; // public agent identity for exact removal, never key-file inference
 	/** Wall-clock expiry in the agent, when a timeout was requested. */
 	expiresAt?: number;
 }
@@ -187,7 +200,7 @@ function runProcess(program: string, args: string[], env?: NodeJS.ProcessEnv): P
 function runProcessInput(
 	program: string,
 	args: string[],
-	input: string,
+	input: string | Buffer,
 	env?: NodeJS.ProcessEnv,
 	timeoutMs?: number
 ): Promise<RunResult> {
@@ -574,14 +587,13 @@ function clearPassphrases(): void {
 function writeAskPass(): { path: string; cleanup: () => void } {
 	const dir = mkdtempSync(join(tmpdir(), "pi-ssh-key-"));
 	const askPath = join(dir, "askpass.sh");
-	// One-liner; the passphrase is read from the process env at call time so it
-	// is never written to disk. The script itself carries no secret.
-	writeFileSync(askPath, "#!/bin/sh\nprintf '%s' \"$PI_SSH_KEY_PASS\"\n");
+	// Supply the secret once. Refuse retries instead of feeding a wrong cached
+	// passphrase forever. The private marker directory contains no secret.
+	writeFileSync(askPath, '#!/bin/sh\n/bin/mkdir "$0.used" 2>/dev/null || exit 1\nprintf \'%s\' "$PI_SSH_KEY_PASS"\n');
 	chmodSync(askPath, 0o700);
 	const cleanup = (): void => {
 		try {
-			unlinkSync(askPath);
-			rmdirSync(dir);
+			rmSync(dir, { recursive: true, force: true });
 		} catch {
 			// best effort
 		}
@@ -593,11 +605,12 @@ async function addKeyToAgent(
 	a: PiAgent,
 	keyPath: string,
 	passphrase: string | undefined,
-	timeoutSecs: number
+	timeoutSecs: number,
+	keyData?: Buffer
 ): Promise<RunResult> {
-	const args = ["ssh-add"];
+	const args: string[] = [];
 	if (timeoutSecs > 0) args.push("-t", String(Math.floor(timeoutSecs)));
-	args.push(keyPath);
+	args.push(keyData ? "-" : keyPath);
 
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
@@ -614,19 +627,21 @@ async function addKeyToAgent(
 		env.PI_SSH_KEY_PASS = passphrase;
 	}
 
-	const res = await runProcess("ssh-add", args, env);
-	if (askPass) askPass.cleanup();
-	return res;
+	try {
+		return keyData ? await runProcessInput("ssh-add", args, keyData, env, 60_000) : await runProcess("ssh-add", args, env);
+	} finally {
+		askPass?.cleanup();
+	}
 }
 
 async function removeKeyFromAgent(a: PiAgent, keyPath: string): Promise<RunResult> {
 	const env: NodeJS.ProcessEnv = { ...process.env, SSH_AUTH_SOCK: a.authSock };
 	if (a.pid) env.SSH_AGENT_PID = String(a.pid);
-	return runProcess("ssh-add", ["-d", keyPath], env);
+	const identity = a.loadedKeys.get(keyPath)?.publicIdentity;
+	return identity ? runProcessInput("ssh-add", ["-d", "-"], identity, env, 5000) : runProcess("ssh-add", ["-d", keyPath], env);
 }
 
-/** macOS `ssh-add` exits 1 ("No such file or directory") yet still adds the
- * key; treat an add as successful when it reports the identity as present. */
+/** Confirm the add result, with identity text for partial CLI success. */
 function addSucceeded(res: RunResult): boolean {
 	return res.code === 0 || /identity added|identity already/i.test(`${res.stdout}\n${res.stderr}`);
 }
@@ -635,70 +650,97 @@ function addSucceeded(res: RunResult): boolean {
 // Masked passphrase prompt (adapted from pi-sudo)
 // ---------------------------------------------------------------------------
 
-async function promptPassphrase(ctx: ExtensionContext, title: string, subtitle?: string): Promise<string | null> {
-	if (ctx.mode !== "tui") return null;
+function createPassphraseInput(
+	tui: { requestRender(): void },
+	theme: ExtensionContext["ui"]["theme"],
+	done: (value: string | null) => void,
+	{ title, subtitle, signal }: { title: string; subtitle?: string; signal?: AbortSignal }
+) {
+	let buf = "";
+	let cachedLines: string[] | undefined;
+	const dialog = bindDialogAbort<string | null>(
+		signal,
+		(value) => {
+			buf = "";
+			cachedLines = undefined;
+			done(value);
+		},
+		null
+	);
 
-	// Show the pane as blocked in herdr (detection cannot classify our custom
-	// TUI), then hand authority back once the prompt resolves.
+	const refresh = (): void => {
+		cachedLines = undefined;
+		tui.requestRender();
+	};
+
+	const handle = (data: string): void => {
+		if (signal?.aborted) return;
+		if (matchesKey(data, Key.escape)) {
+			dialog.finish(null);
+			return;
+		}
+		if (matchesKey(data, Key.enter)) {
+			dialog.finish(buf);
+			return;
+		}
+		if (matchesKey(data, Key.backspace)) {
+			buf = buf.slice(0, -1);
+			refresh();
+			return;
+		}
+		for (const ch of data) {
+			const code = ch.charCodeAt(0);
+			if (code >= 0x20 && code !== 0x7f) buf += ch;
+		}
+		refresh();
+	};
+
+	const render = (width: number): string[] => {
+		if (cachedLines) return cachedLines;
+		const lines: string[] = [];
+		const add = (s: string): void => {
+			lines.push(truncateToWidth(s, width));
+		};
+		add(theme.fg("accent", "─".repeat(width)));
+		add(theme.fg("text", ` ${title}`));
+		if (subtitle) add(theme.fg("muted", ` ${subtitle}`));
+		lines.push("");
+		const dots = "•".repeat(buf.length);
+		add(` ${theme.fg("muted", "passphrase:")} ${theme.fg("accent", dots)}${theme.fg("dim", "▏")}`);
+		lines.push("");
+		add(theme.fg("dim", " Enter to submit • Esc to cancel"));
+		add(theme.fg("accent", "─".repeat(width)));
+		cachedLines = lines;
+		return lines;
+	};
+
+	return {
+		render,
+		invalidate: (): void => {
+			cachedLines = undefined;
+		},
+		handleInput: handle,
+		dispose: () => {
+			buf = "";
+			cachedLines = undefined;
+			dialog.dispose();
+		},
+	};
+}
+
+async function promptPassphrase(
+	ctx: ExtensionContext,
+	title: string,
+	subtitle?: string,
+	signal?: AbortSignal
+): Promise<string | null> {
+	if (ctx.mode !== "tui" || signal?.aborted) return null;
+	// Keep native rendering separate from Herdr ownership and request lifetime.
 	herdrReport("blocked", "ssh key passphrase prompt");
 	try {
-		return await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
-			let buf = "";
-			let cachedLines: string[] | undefined;
-
-			const refresh = (): void => {
-				cachedLines = undefined;
-				tui.requestRender();
-			};
-
-			const handle = (data: string): void => {
-				if (matchesKey(data, Key.escape)) {
-					done(null);
-					return;
-				}
-				if (matchesKey(data, Key.enter)) {
-					done(buf);
-					return;
-				}
-				if (matchesKey(data, Key.backspace)) {
-					buf = buf.slice(0, -1);
-					refresh();
-					return;
-				}
-				for (const ch of data) {
-					const code = ch.charCodeAt(0);
-					if (code >= 0x20 && code !== 0x7f) buf += ch;
-				}
-				refresh();
-			};
-
-			const render = (width: number): string[] => {
-				if (cachedLines) return cachedLines;
-				const lines: string[] = [];
-				const add = (s: string): void => {
-					lines.push(truncateToWidth(s, width));
-				};
-				add(theme.fg("accent", "─".repeat(width)));
-				add(theme.fg("text", ` ${title}`));
-				if (subtitle) add(theme.fg("muted", ` ${subtitle}`));
-				lines.push("");
-				const dots = "•".repeat(buf.length);
-				add(` ${theme.fg("muted", "passphrase:")} ${theme.fg("accent", dots)}${theme.fg("dim", "▏")}`);
-				lines.push("");
-				add(theme.fg("dim", " Enter to submit • Esc to cancel"));
-				add(theme.fg("accent", "─".repeat(width)));
-				cachedLines = lines;
-				return lines;
-			};
-
-			return {
-				render,
-				invalidate: (): void => {
-					cachedLines = undefined;
-				},
-				handleInput: handle,
-			};
-		});
+		return await ctx.ui.custom<string | null>((tui, theme, _kb, done) =>
+			createPassphraseInput(tui, theme, done, { title, subtitle, signal })
+		);
 	} finally {
 		herdrReport("working");
 		herdrRelease();
@@ -793,23 +835,50 @@ function bindStatusContext(ctx: ExtensionContext): void {
 	publishSshStatus();
 }
 
-async function getPassphraseForKey(keyPath: string, keyName: string, ctx: ExtensionContext): Promise<string | undefined> {
+async function protectedPassphrase(
+	flow: PrivateUiFlow,
+	ctx: ExtensionContext,
+	keyPath: string,
+	title: string
+): Promise<string | null> {
+	const answer = await flow.ask(
+		{
+			kind: "secret",
+			title: privatePromptText(title),
+			message: privatePromptText(`Load only ${keyPath}`),
+			timeoutMs: 120_000,
+			maxBytes: 16_384,
+		},
+		async (ownedSignal) => {
+			const value = await promptPassphrase(ctx, title, "Enter passphrase to load it into the agent", ownedSignal);
+			return value === null ? { kind: "cancel" } : { kind: "secret", value };
+		}
+	);
+	return answer.kind === "secret" ? answer.value : null;
+}
+
+async function getPassphraseForKey(
+	keyPath: string,
+	keyName: string,
+	ctx: ExtensionContext,
+	signal?: AbortSignal,
+	flow?: PrivateUiFlow
+): Promise<string | undefined> {
 	const cached = agent?.loadedKeys.get(keyPath)?.passphrase;
 	if (cached) return cached;
 
 	const protectedKey = await isPassphraseProtected(keyPath);
 	if (!protectedKey) return undefined;
 
-	if (!ctx.hasUI) {
+	if (!ctx.hasUI && !flow) {
 		throw new Error(`key ${keyName} is passphrase-protected but there is no interactive UI to prompt for it`);
 	}
 
 	for (let attempt = 0; attempt < MAX_PROMPT_ATTEMPTS; attempt++) {
-		const pass = await promptPassphrase(
-			ctx,
-			`ssh key: ${keyName} is passphrase-protected`,
-			"Enter passphrase to load it into the agent"
-		);
+		const title = `ssh key: ${keyName} is passphrase-protected`;
+		const pass = flow
+			? await protectedPassphrase(flow, ctx, keyPath, title)
+			: await promptPassphrase(ctx, title, "Enter passphrase to load it into the agent", signal);
 		if (pass === null) throw new Error("cancelled passphrase prompt");
 		if (pass.length > 0) return pass;
 	}
@@ -846,7 +915,7 @@ async function loadKey(
 	keyPath: string,
 	timeoutSecs: number,
 	ctx: ExtensionContext,
-	authorization?: { passphrase?: string; signal?: AbortSignal; deadline: number }
+	authorization?: { passphrase?: string; signal?: AbortSignal; deadline: number; keyData?: Buffer; expectedFingerprint?: string }
 ): Promise<LoadedKey> {
 	const epoch = agentEpoch;
 	const name = basename(keyPath);
@@ -854,27 +923,30 @@ async function loadKey(
 	checkAgentEpoch(epoch);
 	const passphrase = authorization ? authorization.passphrase : await getPassphraseForKey(keyPath, name, ctx);
 	checkAgentEpoch(epoch);
-	const fp = await fingerprint(keyPath);
+	const fp = authorization?.expectedFingerprint ?? (await fingerprint(keyPath));
 	checkAgentEpoch(epoch);
 	if (agent !== a || process.env.SSH_AUTH_SOCK !== a.authSock || a.socketIdentity !== socketIdentity(a.authSock))
 		throw new Error("SSH agent authority changed during key loading; retry against the current agent");
 	if (authorization && (authorization.signal?.aborted || Date.now() >= authorization.deadline))
-		throw new Error("SSH request cancelled or expired");
-	const res = await addKeyToAgent(a, keyPath, passphrase, timeoutSecs);
+		throw new SSHApprovalError(authorization.signal?.aborted ? "cancelled" : "expired");
+	const res = await addKeyToAgent(a, keyPath, passphrase, timeoutSecs, authorization?.keyData);
+	const publicListing = await runProcess("ssh-add", ["-L"], { ...process.env, SSH_AUTH_SOCK: a.authSock });
+	const identity = fp ? publicIdentity(publicListing.stdout, fp) : undefined;
 	if (authorization?.signal?.aborted) {
-		await runProcess("ssh-add", ["-d", keyPath], { ...process.env, SSH_AUTH_SOCK: a.authSock });
-		throw new Error("SSH request cancelled");
+		if (identity && agent === a && a.socketIdentity === socketIdentity(a.authSock)) {
+			await runProcessInput("ssh-add", ["-d", "-"], identity, { ...process.env, SSH_AUTH_SOCK: a.authSock }, 5000);
+		}
+		throw new Error("SSH request cancelled; effects may be uncertain");
 	}
 
-	// macOS `ssh-add` can exit 1 (printing "No such file or directory") yet still
-	// add the key, so verify the identity is actually present in the agent
-	// instead of trusting the exit code. When we have no fingerprint (e.g. the
+	// Verify the identity is actually present rather than trusting CLI output
+	// or an exit code alone. When we have no fingerprint (e.g. the
 	// key file could not be read), fall back to the add tool's own success text.
 	const listed = await agentIdentities(a);
 	const present = fp ? listed.includes(fp) : /identity added|identity already/i.test(`${res.stdout}\n${res.stderr}`);
-	if (!present) {
+	if (!present || !addSucceeded(res)) {
 		const msg = res.stderr.trim() || res.stdout.trim() || "ssh-add failed";
-		if (/incorrect passphrase/i.test(msg)) {
+		if (/(?:incorrect|bad) passphrase/i.test(msg)) {
 			// cached passphrase was wrong; clear it so a next load re-prompts
 			const cached = a.loadedKeys.get(keyPath);
 			if (cached) cached.passphrase = undefined;
@@ -889,6 +961,7 @@ async function loadKey(
 		fingerprint: fp,
 		protected: Boolean(passphrase),
 		passphrase,
+		publicIdentity: identity,
 		expiresAt: timeoutSecs > 0 ? Date.now() + timeoutSecs * 1000 : undefined,
 	};
 	a.loadedKeys.set(keyPath, loaded);
@@ -997,7 +1070,8 @@ interface KeyItem {
 	comment?: string;
 }
 
-export async function pickKeys(ctx: ExtensionContext, keyDir: string): Promise<KeyItem[] | undefined> {
+export async function pickKeys(ctx: ExtensionContext, keyDir: string, signal?: AbortSignal): Promise<KeyItem[] | undefined> {
+	if (signal?.aborted) return undefined;
 	const paths = discoverKeys(keyDir);
 	const loadedFingerprints = await listLoadedFingerprints();
 	const items: KeyItem[] = [];
@@ -1009,8 +1083,10 @@ export async function pickKeys(ctx: ExtensionContext, keyDir: string): Promise<K
 			const fp = await fingerprint(path);
 			loaded = fp !== undefined && loadedFingerprints.has(fp);
 		}
+		if (signal?.aborted) return undefined;
 		items.push({ path, name: basename(path), protected: protectedKey, loaded, comment: readComment(path) });
 	}
+	if (signal?.aborted) return undefined;
 	if (items.length === 0) {
 		ctx.ui.notify(`no private keys found in ${keyDir}`, "warning");
 		return undefined;
@@ -1033,13 +1109,14 @@ export async function pickKeys(ctx: ExtensionContext, keyDir: string): Promise<K
 		const maxVisible = 14;
 		const loadedCount = all.filter((row) => row.item.loaded).length;
 		let cachedLines: string[] | undefined;
+		const dialog = bindDialogAbort<KeyItem[] | undefined>(signal, done, undefined);
 
 		const finish = (result: KeyItem[] | undefined): void => {
 			if (chosen.size > 0) {
-				done(items.filter((it) => chosen.has(it.path)));
+				dialog.finish(items.filter((it) => chosen.has(it.path)));
 				return;
 			}
-			done(result);
+			dialog.finish(result);
 		};
 
 		const refresh = (): void => {
@@ -1173,6 +1250,7 @@ export async function pickKeys(ctx: ExtensionContext, keyDir: string): Promise<K
 				cachedLines = undefined;
 			},
 			handleInput,
+			dispose: dialog.dispose,
 		};
 	});
 }
@@ -1203,8 +1281,257 @@ function formatTimeout(secs: number): string {
 // Extension entry point
 // ---------------------------------------------------------------------------
 
+/** One-key tool approval has a portable bounded picker; the manual fuzzy/multi picker is unchanged. */
+async function pickRequestKey(
+	ctx: ExtensionContext,
+	directory: string,
+	flow: PrivateUiFlow,
+	signal: AbortSignal,
+	deadline: number
+): Promise<string | undefined> {
+	const paths = discoverKeys(directory);
+	let page = 0;
+	while (paths.length > 0 && !signal.aborted) {
+		flow.check();
+		const offset = page * 6;
+		const keys = paths.slice(offset, offset + 6);
+		const options = keys.map((path, index) => ({ id: `key_${index}`, label: privatePromptText(basename(path)).slice(0, 110) }));
+		if (page > 0) options.push({ id: "previous", label: "Previous keys" });
+		if (offset + keys.length < paths.length) options.push({ id: "next", label: "More keys" });
+		const answer = await flow.ask(
+			{
+				kind: "choice",
+				title: "Choose an SSH key",
+				message: privatePromptText(`Key folder: ${directory}; page ${page + 1}. Selection does not load a key.`),
+				timeoutMs: Math.min(120_000, Math.max(1, deadline - Date.now())),
+				options,
+			},
+			async (ownedSignal) => {
+				if (ctx.mode !== "tui" || !ctx.hasUI) return { kind: "unavailable" };
+				const label = await ctx.ui.select(
+					"Choose an SSH key",
+					options.map((option) => option.label),
+					{ signal: AbortSignal.any([ownedSignal, signal]), timeout: Math.max(1, deadline - Date.now()) }
+				);
+				const option = options.find((item) => item.label === label);
+				return option ? { kind: "choice", id: option.id } : { kind: "cancel" };
+			}
+		);
+		if (signal.aborted || answer.kind !== "choice") return undefined;
+		if (answer.id === "previous") {
+			page--;
+			continue;
+		}
+		if (answer.id === "next") {
+			page++;
+			continue;
+		}
+		return keys.find((_path, index) => answer.id === `key_${index}`);
+	}
+	return undefined;
+}
+
+interface AccessRequestParameters {
+	reason: string;
+	key_path?: string;
+	approval_timeout_seconds?: number;
+	access_ttl_seconds?: number;
+}
+async function approveRequestedKey(
+	params: AccessRequestParameters,
+	ctx: ExtensionContext,
+	flow: PrivateUiFlow,
+	ttl: number
+): Promise<string> {
+	const approved = await withApprovalDeadline(
+		params.approval_timeout_seconds ?? APPROVAL_TIMEOUT_SECONDS,
+		flow.signal,
+		async (check, dialogSignal, deadline) => {
+			const config = loadConfig(ctx.cwd);
+			const path = params.key_path
+				? expandPath(params.key_path, ctx.cwd)
+				: await pickRequestKey(ctx, config.keyDir, flow, dialogSignal, deadline);
+			check();
+			if (!path || !isPrivateKeyFile(path)) throw new Error("No valid SSH key selected");
+			const answer = await flow.ask(
+				{
+					kind: "choice",
+					title: "Approve SSH access?",
+					message: privatePromptText(`${params.reason} | Key: ${path} | Access TTL: ${ttl}s`),
+					timeoutMs: Math.min(120_000, Math.max(1, deadline - Date.now())),
+					options: [
+						{ id: "allow", label: "Allow this key for the stated lifetime" },
+						{ id: "deny", label: "Deny" },
+					],
+				},
+				async (ownedSignal) => {
+					if (ctx.mode !== "tui" || !ctx.hasUI) return { kind: "unavailable" };
+					const allowed = await ctx.ui.confirm("Approve SSH access?", `${params.reason}\nKey: ${path}\nAccess TTL: ${ttl}s`, {
+						signal: AbortSignal.any([ownedSignal, dialogSignal]),
+						timeout: Math.max(1, deadline - Date.now()),
+					});
+					return { kind: "choice", id: allowed ? "allow" : "deny" };
+				}
+			);
+			check();
+			if (answer.kind !== "choice" || answer.id !== "allow") throw new Error("SSH access denied");
+			const passphrase = await getPassphraseForKey(path, basename(path), ctx, dialogSignal, flow);
+			check();
+			return { path, passphrase, deadline };
+		}
+	);
+	flow.check();
+	await loadKey(approved.path, ttl, ctx, {
+		passphrase: approved.passphrase,
+		signal: flow.signal,
+		deadline: approved.deadline,
+	});
+	return approved.path;
+}
+
+async function prepareManagedKey(
+	reference: KeyReference,
+	ttl: number,
+	ctx: ExtensionContext,
+	flow: PrivateUiFlow
+): Promise<PreparedKeyLoad> {
+	const material = keyMaterial(reference);
+	let passphrase: string | undefined;
+	try {
+		// ssh-keygen cannot fingerprint private-key stdin. Bind the bounded
+		// immutable capture to the unchanged file identity and its public fingerprint.
+		if (
+			keyStamp(reference.path) !== reference.stamp ||
+			(await fingerprint(reference.path)) !== reference.fingerprint ||
+			keyStamp(reference.path) !== reference.stamp
+		)
+			throw Error("Selected key material changed");
+		flow.check();
+		passphrase = await getPassphraseForKey(reference.path, basename(reference.path), ctx, flow.signal, flow);
+		flow.check();
+		return {
+			apply: async () => {
+				flow.check();
+				await loadKey(reference.path, ttl, ctx, {
+					passphrase,
+					signal: flow.signal,
+					deadline: Date.now() + 120_000,
+					keyData: material.bytes,
+					expectedFingerprint: reference.fingerprint,
+				});
+			},
+			close: () => {
+				passphrase = undefined;
+				material.close();
+			},
+		};
+	} catch (error) {
+		passphrase = undefined;
+		material.close();
+		throw error;
+	}
+}
+
 export default function piSshKey(pi: ExtensionAPI): void {
 	let requesting = false;
+	let humanLifetime = new AbortController();
+	const stopHumanRequests = () => {
+		humanLifetime.abort();
+		humanLifetime = new AbortController();
+	};
+	pi.on("session_start", stopHumanRequests);
+	pi.on("session_before_switch", stopHumanRequests);
+	pi.on("session_before_fork", stopHumanRequests);
+	pi.on("session_tree", stopHumanRequests);
+	const management = sshManagement<ExtensionContext>(pi.events, () => humanLifetime.signal, {
+		inspect: async (ctx) => {
+			const socket = agent?.authSock ?? process.env.SSH_AUTH_SOCK;
+			if (socket && !(await probeAgent(socket))) throw Error("SSH agent unavailable");
+			const config = loadConfig(ctx.cwd);
+			const loaded = await listLoadedFingerprints();
+			const inventory = await keyInventory(
+				discoverKeys(config.keyDir),
+				async (path) => ({
+					fingerprint: await fingerprint(path),
+					locked: await isPassphraseProtected(path),
+					comment: readComment(path),
+				}),
+				loaded,
+				agent?.loadedKeys ?? new Map()
+			);
+			return {
+				snapshot: {
+					kind: "keys",
+					keys: inventory.keys,
+					default_ttl_seconds: effectiveDefaultTimeout(config),
+					writable: !isOqtoProxySession(),
+				},
+				references: inventory.references,
+				source: `${agentEpoch}:${socket ?? "none"}:${socket ? socketIdentity(socket) : "none"}`,
+			};
+		},
+		machines: async () => sshMachineInventory(),
+		validate: async (reference) =>
+			keyStamp(reference.path) === reference.stamp && (await fingerprint(reference.path)) === reference.fingerprint,
+		prepare: prepareManagedKey,
+		unload: async (reference) => {
+			await unloadKey(reference.path);
+		},
+		busy: () => requesting,
+		begin: () => {
+			requesting = true;
+		},
+		end: () => {
+			requesting = false;
+		},
+	});
+	pi.events?.on?.(PRIVATE_CONTROL_EVENT, (value) => {
+		if (value && typeof value === "object") management(value as PrivateControlCall<ExtensionContext>);
+	});
+	async function requestNewKey(params: AccessRequestParameters, ctx: ExtensionContext, signal?: AbortSignal) {
+		if (requesting) throw new Error("An SSH approval request is already active");
+		if (isOqtoProxySession())
+			throw new Error(
+				"Proxy grant protocol lacks guaranteed TTL and cancellation; request SSH access from the host administrator"
+			);
+		requesting = true;
+		herdrReport("blocked", "waiting for human SSH access approval");
+		const ttl = params.access_ttl_seconds ?? ACCESS_TTL_SECONDS;
+		const flow = new PrivateUiFlow(pi.events, signal, humanLifetime.signal);
+		try {
+			const keyPath = await approveRequestedKey(params, ctx, flow, ttl);
+			return {
+				content: [{ type: "text" as const, text: `SSH access approved; key lifetime ${ttl} seconds.` }],
+				details: { ok: true, keyPath, ttlSeconds: ttl },
+				structuredContent: { ok: true, keyPath, ttlSeconds: ttl },
+			};
+		} catch (error) {
+			throw sshAccessError(error);
+		} finally {
+			flow.close();
+			requesting = false;
+			herdrRelease();
+		}
+	}
+	// Trusted sibling commands may ask for the same protected picker. The caller
+	// receives only success/failure, never a path, fingerprint or passphrase.
+	pi.events?.on?.("pi-ssh-key:request-for-host/v1", (raw) => {
+		const request = raw as { host?: string; ctx?: ExtensionContext; accept?: (result: Promise<boolean>) => void } | undefined;
+		if (
+			!request ||
+			typeof request.host !== "string" ||
+			!/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,120}$/.test(request.host) ||
+			!request.ctx?.hasUI ||
+			typeof request.accept !== "function"
+		)
+			return;
+		request.accept(
+			requestNewKey({ reason: `Authenticate SSH to ${request.host}` }, request.ctx).then(
+				() => true,
+				() => false
+			)
+		);
+	});
 	pi.registerTool({
 		name: "request_ssh_access",
 		label: "Request SSH Access",
@@ -1237,49 +1564,12 @@ export default function piSshKey(pi: ExtensionAPI): void {
 					structuredContent: { ok: true, keyPath: granted.keyPath, ttlSeconds: remaining },
 				};
 			}
-			if (requesting) throw new Error("An SSH approval request is already active");
-			if (!ctx.hasUI) throw new Error("SSH access requires a human UI");
-			if (isOqtoProxySession())
-				throw new Error(
-					"Proxy grant protocol lacks guaranteed TTL and cancellation; request SSH access from the host administrator"
-				);
-			requesting = true;
-			herdrReport("blocked", "waiting for human SSH access approval");
-			const ttl = params.access_ttl_seconds ?? ACCESS_TTL_SECONDS;
-			try {
-				const deadline = Date.now() + (params.approval_timeout_seconds ?? APPROVAL_TIMEOUT_SECONDS) * 1000;
-				const approved = await withApprovalDeadline(
-					params.approval_timeout_seconds ?? APPROVAL_TIMEOUT_SECONDS,
-					signal,
-					async (check) => {
-						const config = loadConfig(ctx.cwd);
-						const path = params.key_path ? expandPath(params.key_path, ctx.cwd) : (await pickKeys(ctx, config.keyDir))?.[0]?.path;
-						check();
-						if (!path || !isPrivateKeyFile(path)) throw new Error("No valid SSH key selected");
-						if (!(await ctx.ui.confirm("Approve SSH access?", `${params.reason}\nKey: ${path}\nAccess TTL: ${ttl}s`)))
-							throw new Error("SSH access denied");
-						check();
-						const passphrase = await getPassphraseForKey(path, basename(path), ctx);
-						check();
-						return { path, passphrase };
-					}
-				);
-				await loadKey(approved.path, ttl, ctx, { passphrase: approved.passphrase, signal, deadline });
-				return {
-					content: [{ type: "text", text: `SSH access approved; key lifetime ${ttl} seconds.` }],
-					details: { ok: true, keyPath: approved.path, ttlSeconds: ttl },
-					structuredContent: { ok: true, keyPath: approved.path, ttlSeconds: ttl },
-				};
-			} catch {
-				throw new Error("SSH access not granted (denied, cancelled, approval expired, or loading failed)");
-			} finally {
-				requesting = false;
-				herdrRelease();
-			}
+			return requestNewKey(params, ctx, signal);
 		},
 	});
 
 	pi.on("session_shutdown", async () => {
+		stopHumanRequests();
 		agentEpoch++;
 		stopStatusTimer();
 		if (statusContext) {

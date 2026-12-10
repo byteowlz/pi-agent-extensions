@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.2
+
+- Align types with nullable Pi branch IDs, optional System One instructions and the shared turn-card answer map.
+
 ## 0.8.1
 
 - Default `endpoint` is `http://localhost:8010` instead of a machine-specific address;

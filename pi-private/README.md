@@ -2,6 +2,62 @@
 
 `/private` starts a fresh, isolated Pi session. On a clean exit, **each Pi `.jsonl` session file is encrypted separately with age** as `<filename>.jsonl.age`; no encrypted disk image or volume is created. `/private nohistory` additionally omits the history-search extension and all other optional extensions. Both profiles **require age**: if the age executable or key setup fails, Pi is not started. Nothing in this repository changes the global Pi installation or installs age.
 
+## Search-only privacy (no age required)
+
+```text
+/private repo on|off
+/private session on|off [session-id]
+/private status
+```
+
+Repo privacy writes an empty `.pi-private` at the canonical repository root;
+existing sessions from that repo become discoverable only from the same repo.
+Session privacy defaults to the current session and allows only that same session
+(including resume) to discover its history. Explicit session `off` does not bypass
+a private repo. Forks inherit their parent's session setting unless explicitly
+overridden. Both settings persist without changing or moving session files.
+
+CLI equivalent, from the target repository: `bun /path/to/pi-private/cli.ts repo on`,
+`session on <session-id>`, or `status`. No age installation, keys or vault launch
+is involved. See [History Search](../pi-history-search/README.md) for how the
+reader applies these markers to search, listings and direct reads. Other
+indexers must independently support the marker policy.
+
+**`.pi-private` is search filtering; `.private` below is encryption/sealing.**
+They are independent. Existing `.private` markers are not removed or migrated;
+if only search privacy was intended, explicitly replace the old marker after the
+new filtering is installed. A failed seal never provided search exclusion.
+
+## Marked projects (`./.private`)
+
+Put a `.private` file in a project directory and every Pi session started there is
+sealed to a private store when it exits, without launching a separate vault.
+
+```text
+<project>/.private                    empty file, or
+<project>/.private                    {"dir": "/abs/private/store", "remove": true}
+```
+
+- The marker must be an owned, non-symlink regular file that is not group/world
+  writable; anything else is refused and reported rather than trusted.
+- Default store: `$XDG_STATE_HOME/byteowlz/pi-private/projects/<slug>/` (falling
+  back to `~/.local/state/...`), owner-only `0700`; `dir` in the marker overrides
+  it with a normalized absolute path.
+- Sealing uses the **recipient/identity pair** from `~/.config/pi-private/config.json`
+  (`age.recipient` + `age.identityFile`, 0600). There is no key generation or
+  passphrase prompt in a live session: a missing pair or a missing `age` binary
+  fails closed and nothing is sealed.
+- The session is sealed on real exit (`session_shutdown` with reason `quit`) and by
+  `/private seal`. Writing to the store is skipped while a session continues
+  (`new`/`resume`/`fork` hand off, `reload` keeps the same file).
+- Sealing is verified: the archive is decrypted and compared byte-for-byte with the
+  session file before it is accepted, and an existing archive is never overwritten.
+- **Plaintext is kept by default.** With `"remove": true` the plaintext session file
+  is deleted only after that verification; a crash or failed seal leaves it in
+  place. Restore a sealed session with `/private restore <name.jsonl.age>` (writes
+  into the current session directory and refuses to overwrite), and inspect state
+  with `/private status`.
+
 ## Storage and encryption lifecycle
 
 The printed vault directory contains `active/` (0700, Pi's session directory while live), `sealed/` (0700, encrypted individual session files), an age recipient, and an age-protected identity. On a new password-mode vault, the launcher runs `age-keygen | age -p` using pipes, never writing the private identity unencrypted to disk. **Enter a passphrase before Pi starts and retain it.** Subsequent session-file encryption uses only its public recipient, so normal exit can seal automatically without asking for another password. Resume uses `age -d -i identity.age` and asks for the identity passphrase. No key or passphrase is passed in argv or environment.

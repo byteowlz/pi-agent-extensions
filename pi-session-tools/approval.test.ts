@@ -158,3 +158,43 @@ describe("TUI spawn confirmation bounds", () => {
 		expect(await pending).toEqual({ ok: false });
 	});
 });
+
+/** Owner 2026-12-06 (oqto-mobile trx-s8k6): the phone holding input answers the approval. */
+describe("TUI spawn approval reaches the client holding input", () => {
+	test("a remote allow spawns without mounting the terminal modal", async () => {
+		const { PrivateUiBroker } = await import("../pi-tui-rpc/private-ui");
+		const { PRIVATE_UI_EVENT } = await import("../runtime-interactions/private-ui");
+		const frames: Array<{ type: string; requestId?: string; presentationId?: string }> = [];
+		const broker = new PrivateUiBroker(
+			(_client, frame) => frames.push(frame as (typeof frames)[number]),
+			(client) => client === "phone",
+			() => true
+		);
+		broker.handle("phone", { type: "private_ui_attach", version: 1, secretInput: true }, () => undefined);
+		const events = {
+			emit: (name: string, value: unknown) => {
+				if (name !== PRIVATE_UI_EVENT) return;
+				const call = value as Parameters<typeof broker.request>[0];
+				call.response = broker.request(call);
+			},
+		};
+		const { ctx } = tuiContext();
+		const custom = ctx.ui.custom as unknown as ReturnType<typeof mock>;
+		const pending = approveSpawn(ctx, config("confirm"), "Synthetic spawn", false, events);
+		await new Promise((r) => setTimeout(r, 5));
+		const view = frames.find((f) => f.type === "private_ui_request");
+		if (!view) throw new Error("the approval never reached the protected lane");
+		broker.handle(
+			"phone",
+			{
+				type: "private_ui_answer",
+				requestId: view.requestId,
+				presentationId: view.presentationId,
+				answer: { kind: "choice", id: "allow" },
+			},
+			() => undefined
+		);
+		expect(await pending).toEqual({ ok: true });
+		expect(custom).not.toHaveBeenCalled();
+	});
+});

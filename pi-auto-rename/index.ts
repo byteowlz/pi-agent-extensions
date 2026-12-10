@@ -1003,8 +1003,13 @@ async function generateSessionName(
 	sessionId: string | null,
 	wordlist: WordlistConfig | null
 ): Promise<NameGenerationResult> {
+	// Shared-workspace attribution is not the topic. Strip only its first line
+	// from the naming copy, before truncation; never change the stored message.
+	const namingQuery = query.replace(/^@sender:[ \t]+\S[^\r\n]*(?:\r?\n|$)/u, "");
+	if (!namingQuery.trim()) return { name: null, source: null, error: "No message text to name" };
+
 	// 0. Prefer direct endpoint (bypasses Pi model registry entirely)
-	const endpointResult = await tryEndpointGeneration(query, config, ctx);
+	const endpointResult = await tryEndpointGeneration(namingQuery, config, ctx);
 	if (endpointResult?.name) {
 		return endpointResult;
 	}
@@ -1012,13 +1017,13 @@ async function generateSessionName(
 	// 1. Fall back to Pi model registry
 	const resolution = await resolveModelWithFallback(config, ctx);
 
-	const llmResult = await tryLlmGeneration(query, config, ctx, resolution);
+	const llmResult = await tryLlmGeneration(namingQuery, config, ctx, resolution);
 	if (llmResult) {
 		return llmResult;
 	}
 
 	// 2. Deterministic fallback
-	const deterministicName = generateDeterministicName(query, config.fallbackDeterministic, sessionId, wordlist);
+	const deterministicName = generateDeterministicName(namingQuery, config.fallbackDeterministic, sessionId, wordlist);
 
 	if (deterministicName) {
 		debugNotify(ctx, config, `[auto-rename] Using deterministic fallback (${config.fallbackDeterministic})`, "info");

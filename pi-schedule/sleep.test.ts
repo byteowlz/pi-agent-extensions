@@ -316,27 +316,31 @@ describe("config loading", () => {
 		expect(loadSleepConfig(dir).mode).toBe("off");
 	});
 
-	test("invalid and malformed values keep defaults", () => {
+	test("invalid or unreadable policy denies sleep without weakening to a lower-priority config", () => {
 		const dir = tmp();
 		fs.writeFileSync(
 			path.join(dir, "pi-schedule.json"),
 			JSON.stringify({ sleep: { mode: "yolo", minDurationMs: -5, maxPending: 0 } })
 		);
-		expect(loadSleepConfig(dir)).toEqual(DEFAULT_SLEEP_CONFIG);
+		expect(loadSleepConfig(dir).mode).toBe("off");
+		fs.mkdirSync(path.join(dir, ".pi"));
+		fs.writeFileSync(path.join(dir, ".pi", "pi-schedule.json"), '{"sleep":{"mode":"allow"}}');
 		fs.writeFileSync(path.join(dir, "pi-schedule.json"), "{not json");
-		expect(loadSleepConfig(dir)).toEqual(DEFAULT_SLEEP_CONFIG);
+		expect(loadSleepConfig(dir).mode).toBe("off");
+		fs.rmSync(path.join(dir, "pi-schedule.json"));
+		fs.mkdirSync(path.join(dir, "pi-schedule.json"));
+		expect(loadSleepConfig(dir).mode).toBe("off");
+		fs.rmdirSync(path.join(dir, "pi-schedule.json"));
 		fs.writeFileSync(path.join(dir, "pi-schedule.json"), JSON.stringify({ other: true }));
 		expect(loadSleepConfig(dir)).toEqual(DEFAULT_SLEEP_CONFIG);
 	});
 
-	test("maxDurationMs below minDurationMs is ignored", () => {
+	test("maxDurationMs below minDurationMs denies the invalid policy", () => {
 		const dir = tmp();
 		fs.writeFileSync(
 			path.join(dir, "pi-schedule.json"),
 			JSON.stringify({ sleep: { minDurationMs: 60_000, maxDurationMs: 30_000 } })
 		);
-		const cfg = loadSleepConfig(dir);
-		expect(cfg.minDurationMs).toBe(60_000);
-		expect(cfg.maxDurationMs).toBe(DEFAULT_SLEEP_CONFIG.maxDurationMs);
+		expect(loadSleepConfig(dir).mode).toBe("off");
 	});
 });

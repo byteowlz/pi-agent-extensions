@@ -1,5 +1,34 @@
 # pi-schedule
 
+## Timed follow-ups: `/lazy`
+
+```text
+/lazy for 2h -- Continue the cleanup and run the tests.
+/lazy until 18:30 -- Keep reviewing the changes.
+/lazy status
+/lazy stop
+```
+
+Starts immediately when idle, otherwise waits for the current run to finish.
+After each normally completed run, Pi posts the same prompt with a fresh
+countdown (for example, **You have 1 hour 35 minutes left.**). It never posts
+at or after the deadline and does not interrupt work already running.
+`until` uses today's local 24-hour clock on the Pi host; past times are rejected.
+
+One active plan per live session, up to 24 hours and 100 prompts.
+`/lazy stop`, a new user message, an aborted or failed run, a terminating
+tool such as sleep, or a session/branch change or reload ends the plan.
+Follow-ups are attributed extension messages, not new human messages. No
+subagents are spawned or permissions changed, and no background job survives
+closing Pi. Available in TUI and RPC via the same command.
+
+## Guarded error recovery
+
+`pi-error-recovery` can request a one-shot wait through the internal `pi-schedule:recovery-wake` bus. This uses the same store, timers, `sleep.mode`, duration bounds and pending cap as the sleep tool; print/json sessions cannot arm it. Automatic recovery fails closed on malformed policy and revalidates session/guard/policy after approval and before firing. Requests contain live guard/resume callbacks, not model-supplied actions.
+
+Recovery-owned wakes have an explicit token. Cancellation matches that token, never an ID alone. Reload/resume discards these waits because the original live guard is gone; ordinary sleep wakes still resume normally. `/sleep` lists/cancels both. This integration grants no permission to change models, credentials or user settings.
+
+
 Recurring prompts delivered **into a live pi session** — `/schedule` — plus the
 agent-facing `sleep` tool for one-shot wake-ups.
 

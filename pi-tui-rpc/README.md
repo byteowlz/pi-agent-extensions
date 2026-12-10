@@ -34,6 +34,18 @@ herdr pane                     oqto runner                  oqto frontend
   once (`PI_TUI_RPC_LEASE_CONFIRM=1` asks the terminal first); the TUI takes it back instantly
   by just typing. Lease changes are broadcast and shown in the TUI status bar.
 
+## Protected human input (draft)
+
+`private_human_ui_v1` adds negotiated, live-controller-bound secret/choice
+presentations. Answers go only to the requesting extension; observer frames,
+state, history and errors never contain the answer. See
+[the shared interaction contract](../runtime-interactions/README.md). This is
+personal bridge presentation, not Core permission authority or completed managed-client
+support. `private_human_ui_control_v1` exposes the same domain request/status/revoke
+operations; kyz custody is bound to host-only live controller identity, never inherited
+by another UI or inferred from a client-supplied owner string. Raw TUI typing reclaims
+input before submission. Check with `just --working-directory pi-tui-rpc check`.
+
 ## Quick start
 
 ```bash
@@ -107,17 +119,40 @@ queue state/actions with CAS, error list and event/status notices, and builds th
 canonical requests from a terminal choice. oqt TUI/CLI, Oq and a managed runner
 all use one dialect.
 
-### Native source-result frames (read-only)
+### Session announce (oqto-0dfq)
+
+On `session_start` (start/new/switch/fork/resume, not `reload`) the bridge sends
+one fire-and-forget hint to the personal Runner over a private Unix stream
+socket: `$OQTO_SESSION_ANNOUNCE_SOCKET`, else
+`<socketDirectory()>/pi-session-announce.sock`; if that is missing,
+`<socketDirectory()>/oqto-session-announce.path` (0600 same-uid one-line pointer
+written by a Runner whose configured socket root differs) is tried once. The v1 JSONL payload is
+`{v,kind:"session_announce",reason,session_file,session_id,cwd,pid,live_socket,previous_session_file}`
+with canonical absolute paths (`previous_session_file` is the canonical fork parent
+or null); the Runner still performs its own header/
+ownership/root/pin checks, so the hint is never authority. Sends are detached,
+retry at most three times over ~1 s, and are silent when no Runner listens; the
+5-minute discovery sweep remains the fallback. The Core v1 bundle is vendored at
+`pi-tui-rpc/protocol/session-announce/` (Core `aca578c0`, manifest
+`1b64d257…`, fixtures `f3ee5d03…`) with fixture-parity tests and a gate check.
+
+### Native source-result frames
 
 `runtime_interactions_source_v1` is advertised separately from engine
 availability. After the normal `interaction_negotiate`/v1 acceptance, a client
 may send `{"type":"interaction_source","request":…}`; the bridge answers with a
 generated-schema `interaction_source_response` or an `interaction_source_status`
 (`invalid_request`, `not_negotiated`, `source_unavailable`, `source_changed`,
-`unsupported_operation`). Source identity is only the native session id plus the
+`authority_denied`, `unsupported_operation`). Source identity is only the native session id plus the
 source runtime epoch; there is no public binding or host authority on this
-boundary. Served: capabilities, command catalog, queue snapshot, error list and
-an unavailable receipt lookup. Everything else refuses without effects. See
+boundary. Served to any negotiated connection: capabilities, command catalog
+(registered extension commands, prompt templates and skills, plus the built-ins
+the bridge performs as typed operations: name, thinking, model, compact, reload,
+new; terminal-only built-ins are not listed, hence `partial` coverage), queue snapshot, error list and an unavailable receipt lookup.
+Served only to the connection holding the input lease: `command_dispatch`, which
+names a catalog command id for an issued generation and keeps arguments verbatim.
+Its receipt says `started`, never `handled`; nothing replays, so a host must not
+resend an uncertain request. Everything else refuses without effects. See
 `docs/runtime-interaction-adapter.md`.
 
 ### Reloading every live Pi
@@ -148,7 +183,7 @@ Strict JSONL: LF (`\n`) is the only record delimiter; a single trailing `\r` is 
 | `steer` | `message` | Error when idle; error while compacting |
 | `follow_up` | `message` | Error when idle; error while compacting |
 | `abort` | — | Requires the lease |
-| `get_state` | — | Mode, cwd, session ids/name, routing description, model, thinking level, streaming, `isCompacting`, lease, optional source-owned `interactionRuntimeGeneration` |
+| `get_state` | — | Mode, cwd, session ids/name, routing description, model, thinking level, streaming, `isCompacting`, lease, optional source-owned `interactionRuntimeGeneration` and current `contextUsage` |
 | `get_messages` | — | Current branch entries |
 | `lease` | `action: request\|release` | Granted at once; confirm dialog only with `PI_TUI_RPC_LEASE_CONFIRM=1` |
 | `reload` | — | Reload extensions, skills and settings now when idle, or once the current turn and compaction finish. No lease; nothing reaches the model. Replies `{reload:"reloading"\|"queued"\|"already_pending"}`; broadcasts `reload` events (`queued`, `reloading`, `failed`). Hello capability `reload_when_idle_v1` |
@@ -217,6 +252,17 @@ piext-6j02 for the scripted proof. Verified on pi 0.85.1 (2026-09-07):
   its text delivered into the conversation (final answer contained the steer marker).
 - Session-file run: 8/8 JSONL lines valid; both the remote and the TUI user messages plus
   both assistant replies persisted by the single writer.
+
+### Current context observation
+
+`get_state.contextUsage`, when available, is `{ "tokens": 42, "contextWindow": 100 }`
+from Pi's `ctx.getContextUsage()`. It is a current-context estimate, independent of
+`get_session_stats.tokens` lifetime totals. Only the token count and its paired,
+possibly routed window are forwarded, not provider configuration. Explicit null
+tokens mean unknown (for example after compaction); missing usage is omitted.
+Known zero and over-window counts are preserved. Replace the entire observation
+on every snapshot; never substitute a catalog model's window or keep old usage
+when the next state omits it. No extra RPC or input lease is needed.
 
 ### Session routing description
 

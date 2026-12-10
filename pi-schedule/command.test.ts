@@ -74,6 +74,7 @@ extension({
 const schedule = commands.get('schedule');
 assert.ok(schedule, 'schedule command registered');
 assert.ok(commands.get('schedules'), 'schedules alias registered');
+assert.ok(commands.get('lazy'), 'lazy command registered');
 
 const ctx = makeCtx();
 await events.get('session_start')({ reason: 'startup' }, ctx);

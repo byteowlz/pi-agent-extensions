@@ -173,6 +173,7 @@ describe("recall contract", () => {
 			"After compaction, use HistorySearch with scope='current-branch' to recover details missing from the summary before re-deriving them.",
 			"Use HistorySearch with scope='current-tree' for related branches. It excludes the active session by default; also search scope='current-branch' when both are relevant.",
 			"Expand HistorySearch evidence with HistoryRead{sessionId, around: msgIndex, matchPosition}, preserving both anchors to reach details deep inside long messages.",
+			"When the user remembers a session rather than a term ('the session where we ...'), pass decide:true so a decision model scores whole sessions instead of matching words.",
 		]);
 		expect(tools.get("HistorySearch")?.parameters.properties.scope.description).toContain("excluded by default");
 		expect(tools.get("HistorySearch")?.description).toContain("not proof of absence");

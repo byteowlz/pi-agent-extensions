@@ -22,6 +22,7 @@ import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import type { HistorySearchConfig } from "./config.js";
+import { assertHistoryVisible, historyFileVisible } from "./visibility-context.js";
 
 const require = createRequire(import.meta.url);
 
@@ -121,6 +122,8 @@ export interface HistoryHit {
 	sessionName: string | null;
 	matches: HistoryMatch[];
 	branch?: BranchMeta;
+	/** Decision-model verdict when the session was judged. */
+	decision?: import("./decision.js").DecisionVerdict;
 }
 
 export interface IndexStats {
@@ -171,14 +174,17 @@ export function timestampFromFilename(filename: string): string {
 		.replace(/T(\d{2})-(\d{2})-(\d{2})-(\d+)Z/, "T$1:$2:$3.$4Z");
 }
 
-export function listSessionFiles(projDir: string): string[] {
-	let entries: string[];
+function directoryEntries(dir: string): fs.Dirent[] {
 	try {
-		entries = fs.readdirSync(projDir);
+		return fs.readdirSync(dir, { withFileTypes: true });
 	} catch {
 		return [];
 	}
-	return entries.filter((f) => f.endsWith(".jsonl"));
+}
+export function listSessionFiles(projDir: string): string[] {
+	return directoryEntries(projDir)
+		.filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl") && historyFileVisible(path.join(projDir, entry.name)))
+		.map((entry) => entry.name);
 }
 
 // ── Extraction ───────────────────────────────────────────────────────
@@ -711,8 +717,9 @@ export async function searchProject(
 	limit: number,
 	isCurrent: boolean,
 	roleFilter: RoleFilter = "all",
-	allowedSessionIds?: Set<string>
+	requestedSessionIds?: Set<string>
 ): Promise<HistoryHit[]> {
+	const allowedSessionIds = visibleSessionIds(projDir, requestedSessionIds);
 	const project = prettyProject(path.basename(projDir));
 	if (isCurrent) {
 		try {
@@ -746,21 +753,31 @@ export function queryProject(
 	limit: number,
 	roleFilter: RoleFilter = "all"
 ): HistoryHit[] {
+	const allowed = visibleSessionIds(projDir);
 	const project = prettyProject(path.basename(projDir));
 	// Prefer a writable handle so migrations run even on first query; fall back to RO.
 	const db = openDb(projDir, "rw") ?? openDb(projDir, "ro");
 	if (db) {
 		try {
-			return searchDb(db, project, query, limit, config.snippetsPerSession, roleFilter);
+			return searchDb(db, project, query, limit, config.snippetsPerSession, roleFilter, allowed);
 		} catch {
 			// fall through to a live scan if the index is unusable
 		}
 	}
-	return scanProject(projDir, project, query, limit, config.snippetsPerSession, roleFilter);
+	return scanProject(projDir, project, query, limit, config.snippetsPerSession, roleFilter, allowed);
 }
 
 /** Most recent sessions in a project (for the overlay's empty-query view). */
-export function listRecent(projDir: string, limit: number, allowedSessionIds?: Set<string>): HistoryHit[] {
+function visibleSessionIds(projDir: string, requested?: Set<string>): Set<string> {
+	return new Set(
+		listSessionFiles(projDir)
+			.map(sessionIdFromFilename)
+			.filter((id) => !requested || requested.has(id))
+	);
+}
+
+export function listRecent(projDir: string, limit: number, requestedSessionIds?: Set<string>): HistoryHit[] {
+	const allowedSessionIds = visibleSessionIds(projDir, requestedSessionIds);
 	if (allowedSessionIds?.size === 0) return [];
 	const project = prettyProject(path.basename(projDir));
 	const db = openDb(projDir, "rw") ?? openDb(projDir, "ro");
@@ -806,13 +823,9 @@ export function listRecent(projDir: string, limit: number, allowedSessionIds?: S
 
 /** All project dirs under the sessions base (each `--cwd--` directory). */
 export function listProjectDirs(base: string): string[] {
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(base, { withFileTypes: true });
-	} catch {
-		return [];
-	}
-	return entries.filter((e) => e.isDirectory()).map((e) => path.join(base, e.name));
+	return directoryEntries(base)
+		.filter((entry) => entry.isDirectory())
+		.map((entry) => path.join(base, entry.name));
 }
 
 // ── Branch/session metadata ─────────────────────────────────────────
@@ -957,12 +970,12 @@ function buildBranchMeta(
 		}
 	}
 
-	const parentBranchId = header.parentSessionId;
+	const parentBranchId = header.parentSessionId && headersById.has(header.parentSessionId) ? header.parentSessionId : null;
 	let rootSessionId = header.sessionId;
 	const seen = new Set<string>();
 	while (true) {
 		const cur = headersById.get(rootSessionId);
-		if (!cur?.parentSessionId || seen.has(rootSessionId)) break;
+		if (!cur?.parentSessionId || !headersById.has(cur.parentSessionId) || seen.has(rootSessionId)) break;
 		seen.add(rootSessionId);
 		rootSessionId = cur.parentSessionId;
 	}
@@ -1139,6 +1152,7 @@ function readQueryMessages(
 }
 
 export function readSession(filePath: string, opts: ReadOptions): ReadResult {
+	assertHistoryVisible(filePath);
 	const filename = path.basename(filePath);
 	const data = fs.readFileSync(filePath, "utf-8");
 	const { messages } = extractMessages(data);
@@ -1381,6 +1395,7 @@ export function regexShaped(pattern: string): boolean {
 }
 
 export function grepSession(filePath: string, opts: GrepOptions): GrepResult {
+	assertHistoryVisible(filePath);
 	const { messages } = extractMessages(fs.readFileSync(filePath, "utf-8"));
 	const result = grepMessages(filePath, messages, opts);
 	if (result.matchedMessages || opts.regex || opts.fallback === false || !regexShaped(opts.pattern)) return result;
@@ -1448,8 +1463,13 @@ export function getStats(projDir: string): IndexStats {
 	const dbPath = indexDbPath(projDir);
 	const db = openDb(projDir, fs.existsSync(dbPath) ? "ro" : "rw");
 	if (!db) return { indexPath: dbPath, totalSessions: 0, totalChunks: 0, lastUpdated: null };
-	const sessions = (db.prepare("SELECT COUNT(*) AS c FROM sessions").get() as unknown as { c: number }).c;
-	const chunks = (db.prepare("SELECT COUNT(*) AS c FROM messages_fts").get() as unknown as { c: number }).c;
+	const files = listSessionFiles(projDir).map((f) => path.join(projDir, f));
+	const chunks = files.reduce(
+		(n, file) =>
+			n + (db.prepare("SELECT COUNT(*) AS c FROM messages_fts WHERE session_path = ?").get(file) as unknown as { c: number }).c,
+		0
+	);
+	const sessions = files.length;
 	const meta = db.prepare("SELECT value FROM meta WHERE key = 'last_updated'").get() as unknown as { value: string } | undefined;
 	return { indexPath: dbPath, totalSessions: sessions, totalChunks: chunks, lastUpdated: meta?.value ?? null };
 }

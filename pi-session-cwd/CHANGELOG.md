@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Fix `q` dismissal in the project picker using the supported literal key binding.
+
 ## 0.2.0
 
 - Add `/move`: fuzzy project switching driven by configured roots. `/move`

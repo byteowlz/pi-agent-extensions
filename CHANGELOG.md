@@ -2,7 +2,296 @@
 
 All notable changes to pi-agent-extensions will be documented in this file.
 
+## [3.29.3] - 2026-12-10
+
+- Restore the exact checksum-pinned OpenUI tarball so standalone frozen installs do not depend on a pre-populated developer environment.
+- Make the public documentation links self-contained and keep private publication metadata out of the snapshot.
+
+## [3.29.2] - 2026-12-10
+
+- Make History Search independently loadable in release archives while preserving search marker enforcement and denying unavailable optional visibility checks.
+
+## [3.29.1] - 2026-12-10
+
+- Add an AST guard against throw-only Pi admission. Require explicit provider aborts and native tool blocks; a diagnostic or an exception is not a veto.
+
+## [3.29.0] - 2026-12-10
+
+- `/handoff --continue [directory] -- <instructions>` opens an independent workstream in a fresh Herdr tab without handing off the source session's main work. The target gets a focused brief but isn't a tracked subagent and sends no automatic results back. Plain `/handoff` still transfers the main work.
+
+## Subagent settings over runtime policy (pi-tui-rpc 0.9.0)
+
+- Agent kinds follow the installed Herdr: agy is offered with pi, claude, codex, gemini and opencode, and any kind Herdr supports may be allowed (owner 2026-12-08). Without Herdr the default set is accepted.
+- pi-session-tools publishes its subagent settings as the canonical runtime policy (Core contract 49f43db60): spawning switch, this Session and defaults, models, kinds, allowance, approval, loadouts and running subagents, with revisioned writes and close. Tightening applies at once; anything that gives subagents more room asks in protected entry first. Feeds the phone Subagents panel (oqto-mobile trx-v9d5).
+
+## pi-tui-rpc 0.8.0, pi-session-tools subagent approval relay
+
+- Open prompts findable from anywhere (owner 2026-12-06): the bridge reports every open protected prompt in `get_state.pendingPrompts` (kind, title, expiry; never message, options or value), so the Runner can mark the Session as needing an answer on every client. The subagent spawn approval is now a protected choice: the client holding input (the phone) sees and answers it, the terminal keeps its modal with the countdown and model picker, and waits longer than the 120 s prompt limit ask again in rounds. Decisions are unchanged: only an explicit allow spawns.
+
+## runtime-interactions 0.8.0, pi-sudo 3.3.0, pi-tui-rpc 0.7.0
+
+- Pending access (contract Core `8521f8b5e`): a tool call that waits for the human says what it needs as ordered steps, on every client. pi-sudo waits for a locked SSH key and an unanswered password prompt instead of failing; the bridge reports the waits in `get_state.pendingAccess`.
+
+## runtime-interactions 0.7.0, pi-sudo 3.2.0
+
+- Access-management contract at Core `55154a643`: `sudo_grant`, a controller-initiated grant of sudo for the source machine. pi-sudo serves it and fixes three defects of the agent-initiated password prompt (over-long commands, silent retries, unanswered prompts reported as refusals).
+
+## runtime-interactions 0.6.0, pi-kyz 5.1.0
+
+- Access-management contract at Core `894fe05f8`: `credentials` area (kyz task credentials) beside the SSH `keys` area; validators and receipt matching for `credentials_provide` / `credentials_forget`. pi-kyz serves it.
+
 ## [Unreleased]
+
+- **pi-schedule 0.7.0 / bundle 3.28.0** adds `/lazy for 2h -- <prompt>` and
+  `/lazy until 18:30 -- <prompt>` to repeat an attributed prompt with a live
+  countdown after each normal run. Status, stop, deadline, run cap and
+  session lifecycle bound it; no model-facing arming tool or background job.
+
+### Quiet subagent completion and build checks (3.27.1)
+
+- **pi-session-tools** reports subagent completion as a quiet, attributed notice,
+  not an injected user or steering message. Completion history remains available
+  and child output is retrieved on demand.
+- Restore lint and type checks for delegation fixtures, captain status, the
+  project picker and turn classification.
+
+### Explicit native YOLO handoff mode (3.27.0)
+
+- **pi-session-tools** accepts command-pinned `--yolo`: AGY/Claude receive `--dangerously-skip-permissions`, Codex receives `--dangerously-bypass-approvals-and-sandbox` (not `--full-auto`). These relax native checks; Codex also disables its own sandbox. Unsupported targets, including Pi, fail before composition/effects rather than guess.
+- Keep omission behavior unchanged, compose one native argv separator with optional model, and expose the explicit mode in the receipt. Neither prose/briefing nor forged public tool fields can select or clear it; retain one-use/session/target/spawn limits and cancellation without persistent config or unrelated SSH/sudo authority changes.
+- Native bypass does not imply outer containment. Runner-owned Oqto handoffs still fail closed with no host fallback; sandbox-bound Runner launching is separate follow-up `oqto-d5k6`.
+- Tests cover exact mappings, unsupported modes, no-flag/literal-prompt behavior, public parameter spoofing, native subagents, cancellation/replay, disabled spawning and Runner-owned rejection. No live bypass-mode launch, install or reload is performed.
+
+### Cross-CLI main-work handoff (3.26.0)
+
+- **pi-session-tools** adds `/handoff [directory] --agent kind [--model model] [-- prompt]`, keeping Pi as the default. Other Herdr-supported CLIs (including AGY, Claude and Codex) start in a fresh tab, using the current cwd when no directory is supplied.
+- Target kinds are command-pinned and discovered from installed Herdr help before composition and again before dispatch; unknown or removed kinds fail without fallback. Native models use the target CLI configuration, or literal `--model` values for AGY/Claude/Codex, never the parent Pi registry. Unsupported model overrides are rejected; `native-default` receipts do not claim an observed model.
+- Preserve one-use approval, enabled/allowance/target/session checks, shared SSH endpoint limits and truthful uncertain/failure receipts. Other CLIs receive no Pi session/resume flags, tool-policy copy or fabricated native Session/delegation edge. Ordinary delegation restrictions remain intact.
+- Regression coverage uses fake Herdr with real extension wiring, native Pi replacement and real isolated SSH signing/expiry/revoke for subagent/Pi/AGY routes. The SSH fixture now implements the current private-UI event bus (its on-only failure reproduced on the immutable base); no production SSH policy changes, live cross-CLI agent, install or reload is performed.
+
+### Source-owned SSH/sudo management
+
+- Runtime consumer 0.5 adds the hash-pinned canonical access-management contract: bounded metadata inventories, exact key multi-selection/TTL, sudo cache policy and selected forget. Private control is admission, never approval; mutations preserve domain authority and explicit source-owned consent.
+- SSH pins the opened key descriptor and bounded immutable input, prepares all private unlocks before effects, revalidates the complete inventory after human unlock before the first mutation, and removes only the matching cryptographic public identity. An inherited agent may be shared: key lifetimes are not destination restrictions or Session isolation. Unsupported/ambiguous SSH configuration is explicitly incomplete and never executed.
+- Controller/source changes, stale key identities, mismatched owners and uncertain/partial effects fail without replay or raw error values. Real isolated encrypted-key loading/removal and canonical producer/metadata cases cover the actual extension entrypoint. No live reload, user-key mutation, PAM operation, native-menu delivery or biometric vault cache is implied.
+
+### Host-neutral protected SSH/sudo entry (3.25.0)
+
+- Canonical protected choice/secret/cancel types come from Oqto `2b6d6b891`, with generated ESM/schema/shared corpus and immutable source pin. The neutral presenter/workflow imports no Pi API, socket, filesystem or extension loader; Pi TUI/RPC is an adapter, not the contract.
+- **pi-ssh-key** tool approvals, bounded key selection and masked passphrases use the shared private lane. **pi-sudo 3.1.0** uses it for local/remote masked passwords with exact scope/reason/command. Keep domain policy, key TTL, sudo cache and KYZ storage/release authority independent; no generic Selection grant or chat-secret fallback.
+- Pin one live owner across a workflow, dismiss on source/controller/Session loss and bounded expiry, preserve expiry versus cancellation, suppress presenter-error values and never retry uncertain replies. Existing manual SSH multi-select remains local.
+- 110 canonical-only producer tests pass, including isolated real encrypted SSH keys and private Rust vault-helper save/restart/cancel/canary scans. The loaded-badge fixture no longer assumes a full-path fuzzy query excludes another row; reproduced on exact base, production matching unchanged.
+- Runtime consumer 0.4.0 and repository deployment include the shared support files. No npm/public publication, live Pi reload or Runner deployment implied. Managed/oqt/app qualification is separate; full repository typecheck remains blocked by separately evidenced baseline/current foreign errors, not waived here.
+
+### Handoff instructions, successor model and SSH sharing (3.24.0)
+
+- **pi-session-tools** accepts `/handoff [directory] [--model provider/model] [-- prompt]`. Additional instructions are pinned to the human request, included during composition and appended verbatim to the bounded saved brief/successor prompt. Existing path-only commands remain compatible.
+- Exact model overrides bypass delegation-only eligibility gates, not ordinary launch checks; unknown/unavailable selection fails without substitution. Same-tab handoff uses the replacement instance's live API and a one-use fresh-session guard, retaining the current model when no override is given.
+- New-tab handoff now shares the caller SSH agent/proxy endpoint through the existing allowlist, without keys, secrets, process ownership or lifetime renewal. Generated-key signing tests cover original TTL and parent revoke. Same-tab extension-owned SSH shutdown remains unchanged and is documented; no independent lease or blanket permission transfer is claimed.
+- Native offline RPC tests verify fresh model selection before kickoff. No install, reload, live tab or existing conversation changes are performed.
+
+### Neutral edit-agent continuation (3.23.1)
+
+- **pi-edit-agent 2.1.1** no longer announces that the user edited the previous assistant message. Continue uses neutral extension-owned text; visible mode does not fabricate a human turn. The old shipped/example notice is normalized in memory, with no config/history rewrite.
+- Native command/session/provider-projection regressions cover defaults, visible mode, legacy settings and retained originals. No installation/reload or affected-session changes performed.
+
+### Search-only repo and session privacy (3.23.0)
+
+- **pi-private 0.4.0** adds explicit repo/session on/off commands, CLI equivalents and visibility status independently of age sealing. `.pi-private` restricts repository history; individual flags restrict sessions to their own caller identity and survive resume.
+- **pi-history-search** enforces visibility through cached FTS, exact/regex fallback, recent/branch lists, direct-ID reads/grep and decision cards with captured host context in its generated process worker. No installation, runtime reload, existing-marker migration or automatic declassification is performed.
+
+### Manual handoff model continuity (3.22.6)
+
+- **pi-session-tools** launches a command-backed handoff on the current model without subagent model/loadout allowlists or model substitution. Missing model state fails explicitly; ordinary subagent restrictions, other spawn limits and one-use/target/receipt safeguards remain.
+- Regression coverage distinguishes manual continuation from disallowed ordinary delegation, including global/session model scopes and model disappearance. No installation/reload performed.
+
+### Parent SSH-agent delegation (3.22.5)
+
+- **pi-session-tools** forwards the spawning process's SSH socket and proxy context to ordinary subagent tabs, rather than relying on Herdr daemon credentials. Clear unrelated daemon socket/PID defaults; do not copy private keys, passphrases or ownership.
+- Existing TTL/revocation remain on the shared agent; no key reload or lifetime renewal. Handoff/side-session semantics and spawn policy gates are unchanged.
+- Added a real parent-approved encrypted-key signing fixture against an unrelated daemon agent, plus expiry/revocation and restricted-env regressions. No installation/reload performed.
+
+### Sleeping subagent lifecycle (3.22.4)
+
+- **pi-session-tools** treats pending/overdue scheduler wakes as waiting rather than task completion; waiting children retain monitoring and allowance. A consumed wake is not proof of resumed-work completion.
+- Publish optional per-session work lifecycle metadata and reconcile it using exact native launch receipts. Keep legacy waits conservative, reject malformed status inventories, and fence asynchronous polls against session replacement. No transcript parsing, new permissions, scheduler dependency or retroactive ledger repair.
+- Added isolated producer/observer lifecycle, wake handover, allowance, malformed metadata, one-shot notification and stale-session regressions. No installation/reload performed.
+
+### Command-authorized handoff (3.22.3)
+
+- **pi-session-tools** treats `/handoff` as approval for its exact one-use successor launch, avoiding a redundant spawn prompt that could cancel an already-requested transfer. Ordinary subagent calls still prompt; configured spawn/model/allowance limits, target/session checks and uncertain-launch safeguards remain.
+- Regression fixtures cover confirm/timeout/native handoffs, unchanged ordinary-spawn approval, policy changes, altered destinations, receipts and replay. No installation/reload performed.
+
+### Native SSH approval lifecycle (3.22.2)
+
+- **pi-ssh-key** closes expired/cancelled approval, key-picker and masked passphrase dialogs; reports expiry explicitly and preserves the separate access TTL. Prevented late approval from appearing actionable after the request ended.
+- Load only the approved key, stop repeating a wrong askpass secret, and verify successful addition plus identity presence. Added isolated encrypted-key/agent regression coverage; no installation or reload performed.
+
+### Live recovery-wake status (3.22.1)
+
+- Recovery status checks live scheduler ownership instead of treating a retained cancel handle as an active wait. A cancelled/fired/reloaded wake now reports `waiting=false`; retries and permissions are unchanged.
+
+### Bounded provider recovery and private corpus (3.22.0)
+
+- **pi-error-recovery** waits for native settlement, persists episode retry budgets, accepts only supported reasoning fixes and evidenced reset times, and stops on stale state or unknown/credential/context/policy errors. Removed time-based budget resets and cached overrides of later user settings; image and exact triggering-error filtering share one hook.
+- **pi-schedule 0.6.0** supplies guarded recovery wakes through the existing sleep policy/store/timers. Off/ask/allow, duration bounds, pending caps and headless restrictions remain in force. Guarded waits never replay after reload, and cancellation cannot touch a reused ordinary wake ID.
+- Optional registry-authenticated System One advice is disabled by default and cannot authorize actions. Native custom-message continuations avoid confusing retries with genuine user input. No installation/reload performed.
+- Added private all-session error census, training-ineligible JSONL export, explicit review and bounded D3 evaluation CLI. Documented the restricted corpus, pilot limitations and Jev distillation prohibition; no ModernBERT training or publication.
+
+### Main-work handoff (3.21.0)
+
+- **pi-session-tools**: `/handoff` asks the current agent to write a self-contained
+  handoff, then replaces this tab with a fresh session in the same cwd. The brief
+  becomes its first prompt; no conversation fork or connection/authority transfer.
+  Session replacement is deferred until the agent settles and uses Pi's fresh
+  replacement context. The old session remains saved for resume.
+- `/handoff <dirname>` instead launches a fresh Pi in a new Herdr tab at an existing
+  absolute, relative or sibling directory. It reuses the subagent policy, approval,
+  allowance, exact launch validation and durable tracking, with a `[handoff]` label
+  and a main-work prompt rather than the sub-task notice. Unsupported tmux/Runner
+  spawn routes fail closed. No new directory or checkout is created.
+- The agent-facing `handoff` tool accepts the command's one-use, session-bound
+  request ID and a bounded Markdown brief (32 KiB), saved as owner-only local state
+  outside repositories. Cancelled/stale/replayed requests cannot launch; ambiguous
+  launches and failed prompt submissions are not reported as completed or blindly
+  retried. `/handoff cancel` clears pending work; briefs are retained for recovery.
+
+### Marked private projects (3.20.0)
+
+- **pi-private**: a `./.private` marker in a work directory seals each session for
+  that project into an owner-only store on real exit, without launching a vault.
+  Sealing is verified by decrypting and comparing the archive, an existing archive
+  is never overwritten, plaintext is retained unless the marker opts into removal
+  (`"remove": true`) and a failed seal always keeps it. `/private status`,
+  `/private seal` and `/private restore <name>` cover inspection, manual sealing and
+  recovery. Markers that are symlinks, malformed, or group/world writable are
+  refused; missing `age` or a missing recipient/identity pair fails closed.
+
+### Delegation sidecar fact-set integrity (3.19.2)
+
+- **pi-session-tools**: "unchanged" no longer normalizes the existing sidecar before
+  comparing. The raw fact set must be within the readable bound (200), fully
+  representable, scoped to the envelope's parent and unique by child id; an
+  over-bound, duplicate, conflicting or foreign-parent fact set is rewritten to the
+  canonical bounded projection instead of being reported as a successful no-op, so a
+  reader that rejects more than the bound is never handed an unreadable file.
+
+### Delegation sidecar hardening (3.19.1)
+
+- **pi-session-tools**: the projection temp file is created exclusively under an
+  unpredictable name (`O_CREAT|O_EXCL`, no-follow, `0600`) and written through a
+  file descriptor, so a pre-created file or symlink at a predictable temp path can
+  never be truncated or followed. Existing sidecars are read through a bounded,
+  no-follow descriptor limited to the byte ceiling; symlinks, directories and
+  oversized files are not treated as facts.
+- **pi-session-tools**: "unchanged" now requires every canonical fact to match -
+  envelope version, kind, parent and completeness, plus each relation's kind,
+  parent, child, evidence and confirmation timestamp - so a corrupted fact is
+  repaired instead of preserved as a successful no-op.
+- **pi-session-tools**: removing a zero-edge sidecar reports every failure except
+  `ENOENT` (`remove-failed`), and any successful outcome clears the operator
+  warning surfaced by `/subagent list`.
+- **pi-session-tools**: launch confirmation now requires the exact requested agent
+  identity (`result.agent.name`, plus a returned `pane_id` when present). A missing,
+  empty, malformed, lost, other-agent or other-pane response is an unknown outcome:
+  no spawned claim, no delegation edge, effects stay `possible`, and no blind retry.
+- `biome.json` ignores the local, git-excluded `target/` directory so preserved
+  review artifacts stay out of the lint gate.
+
+### Delegation evidence for spawned subagents (3.19.0)
+
+- **pi-session-tools**: a confirmed `pi` subagent launch now retains an explicit
+  delegation edge - the launcher-generated child Session id, the authoring parent
+  Session id and herdr's start confirmation - additively in the per-session ledger
+  and in finished history. Cancelled, failed, ambiguous and non-Pi launches claim
+  nothing, and an edge is never rewritten by another Session, so an inherited fork
+  cannot reauthor it.
+- **pi-session-tools**: an optional identity-only projection is written beside the
+  exact parent Session file (`<session-file>.relations.json`, derived only from
+  `ctx.sessionManager.getSessionFile()`), so a Host confined to a configured native
+  session root can read delegation facts without a sibling directory, `HOME` guess
+  or new trust configuration. Bounded (200 relations, 64 KiB), atomic (same-dir
+  temp + rename, `0600`), unchanged sets are not rewritten, zero-edge parents have
+  their own sidecar removed, and write failures are surfaced instead of swallowed.
+- Historical rows keep no edge: no readable-id, title, tab, cwd or time recovery and
+  no retroactive scan or backfill. Existing delegation coverage is 0 by design and
+  unresolved rows stay roots. Contract: `docs/session-delegation-contract.md`.
+
+### Current-context state observation (3.18.0)
+
+- **pi-tui-rpc**: `get_state` now includes optional `contextUsage` from Pi's
+  current-context estimate, with only `tokens` (including explicit null) and its
+  source-paired `contextWindow`. Missing usage is omitted, zero and over-window
+  counts are preserved, and each snapshot replaces the pair. This is independent
+  of lifetime session totals and does not add an RPC or scan those totals.
+- Synthetic socket coverage checks routed/model window replacement, null/missing,
+  zero, over-window counts and secret filtering without an input lease.
+
+### Announce diagnostics opt-in (3.17.5)
+
+- **pi-tui-rpc**: the announce lifecycle diagnostics (`announce-deferred`,
+  `watch-start`, `watch-fire`, `watch-ack`) are now silent by default and only
+  emitted with `PI_SESSION_ANNOUNCE_DEBUG=1`, so a fresh Pi's scrollback stays
+  clean. Behavior is unchanged.
+
+### Fix lazy announce: use the post-persist session id (3.17.4)
+
+- The lazy watcher compared the id captured at `session_start` with the id after
+  Pi persisted the file. Pi assigns the real native id only when it first writes
+  the JSONL, so the watcher canceled itself instead of announcing. It now uses
+  the CURRENT id/file at each tick (a real switch replaces the watcher from the
+  next `session_start`), and starts watching when Pi reports a not-yet-created
+  path as well as when it reports null.
+- Bounded stderr diagnostics: `announce-deferred`, `watch-start`, `watch-fire`,
+  `watch-ack` always; per-attempt `send-fail`/pointer details with
+  `PI_SESSION_ANNOUNCE_DEBUG=1`. One line per lifecycle event, max 1 KB.
+
+### Announce the lazily-created session file (3.17.3)
+
+- Fresh herdr Pis create their JSONL only on the first prompt, so the
+  `session_start` announce was skipped silently and the Session stayed invisible
+  until the 5-minute sweep (Core live measurement). The emitter now watches
+  (detached, unref'd, canceled on switch/shutdown) until the file appears and
+  announces once with the original reason; a repeat ack is `duplicate`.
+- Tests: null-file start announces when the file appears exactly once; a session
+  switch cancels the watcher; reload/missing-file behavior unchanged.
+
+### Session-announce bundle pinned (3.17.2)
+
+- Vendored Core `session-announce/v1` at commit `aca578c0` (spec, fixtures,
+  operations, index.ts, manifest; manifest SHA `1b64d257…`, fixtures
+  `f3ee5d03…`) under `pi-tui-rpc/protocol/session-announce/` with SOURCE.json.
+- The emitter now matches v1 exactly: `previous_session_file` (canonical fork
+  parent, null otherwise), optional `live_socket` omitted unless the Runner
+  provided `PI_TUI_RPC_SOCKET`, client-side v1 validation before send, 8 KiB
+  bound. Pointer fallback unchanged.
+- Fixture-parity tests (5 valid / 12 invalid), bundle byte checks and the
+  `just check` verifier cover the announce contract; pre-commit watches it too.
+
+### Announce v1 additions: fork lineage and Runner pointer (3.17.1)
+
+- **pi-tui-rpc**: `session_announce` now carries the Core v1 optional
+  `previous_session_file` (canonical fork parent, null elsewhere) and falls back
+  once to `<socketDirectory()>/oqto-session-announce.path` when the default
+  announce socket is missing. The pointer is honoured only as a 0600 same-uid
+  regular file with an absolute path; unsafe or missing pointers are ignored.
+- Tests cover fork lineage, null lineage elsewhere, pointer fallback and unsafe
+  pointer rejection.
+
+### Session announce to the personal Runner (3.17.0)
+
+- **pi-tui-rpc**: on `session_start` emit a detached v1 `session_announce` hint
+  (start/new/switch/fork/resume; `reload` skipped) over
+  `$OQTO_SESSION_ANNOUNCE_SOCKET` or `<socketDirectory()>/pi-session-announce.sock`.
+  Canonical absolute session/cwd paths, session id, pid and the bridge live
+  socket; one JSONL line in, one ack line out. Bounded retry (~1 s), silent when
+  no Runner is listening, and never blocks Pi. The Runner validates the file
+  independently, so the hint is not authority.
+- Tests cover the exact payload keys, start/switch emissions, reason mapping,
+  canonical/symlink path handling, no-Runner timing and skip cases.
+- Core's `session-announce` spec/manifest is not published yet; the payload is
+  pinned here from the agreed v1 shape and will be vendored with SOURCE.json and
+  fixture parity once Core pushes it.
 
 ### Public mirror preparation (3.16.1)
 

@@ -290,28 +290,10 @@ describe("pi-herdr-tools catalog layering", () => {
 });
 
 describe("finished subagent delivery", () => {
-	test("a finished subagent is steered into the running turn, not queued as a follow-up", () => {
-		const calls: Array<{ content: unknown; options: unknown }> = [];
-		const pi = {
-			sendUserMessage: (content: unknown, options: unknown) => {
-				calls.push({ content, options });
-			},
-		};
-		const notices: string[] = [];
-		const ctx = { ui: { notify: (text: string) => notices.push(text) } };
-		notifyFinished(
-			pi as unknown as Parameters<typeof notifyFinished>[0],
-			ctx as unknown as Parameters<typeof notifyFinished>[1],
-			{
-				name: "sub-abc",
-				label: "Review",
-				model: "synthetic/model",
-				cwd: "/synthetic",
-			} as unknown as Parameters<typeof notifyFinished>[2]
-		);
-		expect(calls).toHaveLength(1);
-		expect(calls[0].options).toEqual({ deliverAs: "steer" });
-		expect(String(calls[0].content)).toContain("has FINISHED its task");
-		expect(notices).toEqual(["Subagent sub-abc finished its task."]);
+	test("completion identifies the child in one non-blocking notice", () => {
+		const notices: Array<{ text: string; level: string }> = [];
+		const ctx = { ui: { notify: (text: string, level: string) => notices.push({ text, level }) } };
+		notifyFinished(ctx as unknown as Parameters<typeof notifyFinished>[0], { name: "sub-abc", label: "Code\nReview\u202e" });
+		expect(notices).toEqual([{ text: "Subagent · Code Review (sub-abc) — finished. See /subagent history.", level: "info" }]);
 	});
 });

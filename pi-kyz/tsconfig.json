@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.json",
+  "include": ["index.ts", "prompt.ts", "session.ts", "scrub.ts", "stream.ts"],
+  "exclude": []
+}

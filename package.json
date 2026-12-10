@@ -1,6 +1,6 @@
 {
 	"name": "pi-agent-extensions",
-	"version": "3.16.1",
+	"version": "3.29.3",
 	"description": "Extensions for the pi coding agent",
 	"type": "module",
 	"private": true,
@@ -11,7 +11,7 @@
 		"build:workflow": "node scripts/sync-durable-workflow-runtime.mjs",
 		"build:history-worker": "node scripts/sync-history-worker.mjs",
 		"check": "npm run lint && npm run typecheck",
-		"lint": "biome check .",
+		"lint": "biome check . && node scripts/lint-pi-admission.mjs",
 		"lint:fix": "biome check --write .",
 		"typecheck": "tsgo --config tsconfig.json",
 		"test": "bun test",

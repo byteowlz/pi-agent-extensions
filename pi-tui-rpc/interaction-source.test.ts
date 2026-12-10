@@ -46,12 +46,14 @@ function sourceDeps(
 		adapter?: InteractionAdapter;
 		source?: () => typeof IDENTITY | undefined;
 		negotiated?: () => boolean;
+		controls?: () => boolean;
 	} = {}
 ) {
 	return {
 		adapter: over.adapter ?? new InteractionAdapter(),
 		currentSource: over.source ?? (() => IDENTITY),
 		negotiated: over.negotiated ?? (() => true),
+		...(over.controls ? { controls: over.controls } : {}),
 	};
 }
 
@@ -149,7 +151,7 @@ test("catalog, queue and error sources pass through canonical results", async ()
 	}
 });
 
-test("every non-read-only source operation is refused with unsupported_operation and runs nothing", async () => {
+test("dispatch without the input lease is authority_denied; other effects stay unsupported; nothing runs", async () => {
 	let dispatches = 0;
 	const commands: CommandEnginePort = {
 		catalog: () => pair("catalog").response.result as never,
@@ -163,8 +165,25 @@ test("every non-read-only source operation is refused with unsupported_operation
 		const result = await handleSourceFrame(frameOf(name), sourceDeps({ adapter }));
 		expect({ name, type: result.type }).toEqual({ name, type: "interaction_source_status" });
 		if (result.type !== "interaction_source_status") continue;
-		expect({ name, code: result.code }).toEqual({ name, code: "unsupported_operation" });
+		expect({ name, code: result.code }).toEqual({
+			name,
+			code: name === "dispatch_raw_request" || name === "policy_apply_request" ? "authority_denied" : "unsupported_operation",
+		});
 	}
+	// An explicit false and a throwing-free absent lease are the same refusal.
+	const denied = await handleSourceFrame(frameOf("dispatch_raw_request"), sourceDeps({ adapter, controls: () => false }));
+	expect(denied).toMatchObject({ type: "interaction_source_status", code: "authority_denied" });
+	// A lease never upgrades decisions or queue writes in this tranche.
+	for (const name of ["decide_request", "queue_apply_request"]) {
+		const result = await handleSourceFrame(frameOf(name), sourceDeps({ adapter, controls: () => true }));
+		expect(result).toMatchObject({ type: "interaction_source_status", code: "unsupported_operation" });
+	}
+	// Policy writes need a policy owner; without one the family is unavailable, never a write.
+	const ownerless = await handleSourceFrame(frameOf("policy_apply_request"), sourceDeps({ adapter, controls: () => true }));
+	expect(ownerless).toMatchObject({
+		type: "interaction_source_response",
+		response: { result: { kind: "unavailable", family: "permission_config", reason: "unsupported_operation" } },
+	});
 	expect(dispatches).toBe(0);
 });
 
@@ -259,4 +278,45 @@ test("forged bindings, host claims and malformed frames are status errors with c
 		},
 	};
 	expect(await handleSourceFrame(huge, sourceDeps())).toMatchObject({ code: "invalid_request" });
+});
+
+/** Owner 2026-12-07 (oqto-mobile trx-v9d5): the phone Subagents panel reads and writes policy. */
+test("policy reads serve any negotiated connection; writes go to the owner only with the input lease", async () => {
+	const policy = (pair("policy").response.result as { policy: unknown }).policy;
+	const applied: unknown[] = [];
+	const adapter = new InteractionAdapter({
+		ports: {
+			policy: {
+				read: () => policy as never,
+				apply: (operation) => {
+					applied.push(operation);
+					return operation.changes.some((change) => change.setting === "allow_mode")
+						? { kind: "rejected", code: "policy_denied" }
+						: { kind: "ok", policy: policy as never };
+				},
+			},
+		},
+	});
+	expect(adapter.capabilities().find((report) => report.family === "permission_config")?.state).toBe("available");
+	const read = await handleSourceFrame(frameOf("policy_request"), sourceDeps({ adapter }));
+	expect(read).toMatchObject({ type: "interaction_source_response", response: { result: { kind: "policy", policy } } });
+	expect(await handleSourceFrame(frameOf("policy_apply_request"), sourceDeps({ adapter }))).toMatchObject({
+		type: "interaction_source_status",
+		code: "authority_denied",
+	});
+	expect(applied).toHaveLength(0);
+	const write = await handleSourceFrame(frameOf("policy_apply_request"), sourceDeps({ adapter, controls: () => true }));
+	expect(write).toMatchObject({ type: "interaction_source_response", response: { result: { kind: "policy" } } });
+	expect(applied).toHaveLength(1);
+	const ownerless = new InteractionAdapter({
+		ports: {
+			policy: { available: () => false, read: () => policy as never, apply: () => ({ kind: "ok", policy: policy as never }) },
+		},
+	});
+	expect(ownerless.capabilities().find((report) => report.family === "permission_config")?.state).toBe("unavailable");
+	expect(await ownerless.policyRead()).toEqual({
+		kind: "unavailable",
+		family: "permission_config",
+		reason: "unsupported_operation",
+	});
 });

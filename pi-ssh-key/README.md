@@ -15,7 +15,22 @@ pi install npm:@byteowlz/pi-ssh-key
 Or for local development, drop the directory at
 `~/.pi/agent/extensions/pi-ssh-key/` — pi auto-discovers it on startup.
 When updating a copied installation, replace the **whole directory**, including
-`agent-connection.ts`, then reload/restart Pi; replacing `index.ts` alone is insufficient.
+`agent-connection.ts`, plus the qualified sibling `runtime-interactions` support
+package, then reload Pi only at an agreed safe boundary. The repository installer
+copies that shared package; replacing `index.ts` alone is insufficient. Current
+protected-entry source is not an npm publication or a live Runner update.
+
+## Native access management
+
+The canonical private-control `access/request` adapter exposes key inventory,
+exact multi-selection load/unload with TTL and read-only literal SSH aliases.
+Selections are source/revision/controller-bound; all private unlocks finish before
+mutations. No changed key or inherited untracked identity is silently substituted.
+An inherited SSH agent may be shared: these lifetimes are not destination-specific
+restrictions or process isolation. Includes, Match commands and connections are
+never executed for inventory; unsupported configuration is explicitly incomplete.
+Run `just check-access-management` for canonical, synthetic-domain and real
+isolated encrypted-key coverage. This is source support, not native-menu delivery.
 
 ## Why
 
@@ -31,7 +46,7 @@ way to populate it:
   multi-select picker (type to filter, `space` selects, `Ctrl+A` toggles all filtered keys; plain `a`/`A` filter normally,
   `Enter` loads the selection — keys already in the agent are marked `[loaded]`
   and passphrase-protected keys `[locked]`; the header shows the loaded count,
-  and typing `loaded` filters to what the agent already holds), and a
+  and `loaded` is a searchable marker alongside names, comments and full paths), and a
   masked passphrase prompt that reaches `ssh-add` through `SSH_ASKPASS`
   (never a GUI askpass, never a TTY). Multiple selected keys are loaded one
   at a time, so passphrase prompts appear sequentially, one per key.
@@ -52,6 +67,22 @@ way to populate it:
   correctly; state authority is handed back to herdr's detection afterwards.
 - **Lifetime** — a key can be bound to an agent lifetime (`ssh-add -t`), so it
   forgets itself after a timeout.
+
+## Protected tool requests
+
+Agent-requested approval, one-key selection and masked passphrase entry share the
+canonical host-neutral protected port. Pi TUI RPC is one adapter; app/oqt hosts
+need their own authenticated, source/controller-fenced adapter. No generic chat,
+Selection or caller approval flag is a grant. Unsupported protected clients fail
+closed. Source loss invalidates partially answered consent; completed key TTL and
+agent ownership are still SSH's authority. No automatic uncertain retries.
+
+Trusted sibling Pi commands can request the same protected picker after a
+read-only SSH authentication check fails: emit `pi-ssh-key:request-for-host/v1`
+with `{host, ctx, accept(promise)}`. The synchronous callback receives a promise
+of a boolean, never a secret. No listener means unsupported. A denial, timeout,
+proxy restriction or session change fails closed. This is not host trust setup
+or an SSH login-password prompt.
 
 ## Commands
 
@@ -194,11 +225,14 @@ extension added have a tracked expiry.
 
 `request_ssh_access` requires a non-empty `reason`. `key_path` is optional:
 the human picker supplies a key (only its first selection is used). Every request
-requires explicit confirmation, including unencrypted and previously loaded keys.
-Passphrases stay in the existing masked local UI and never appear in tool results.
+requires explicit confirmation unless the requested key already has a live, verified
+grant in this session (reusing it does not extend its lifetime). Passphrases stay in
+the existing masked native TUI and never appear in tool results.
 
 - `approval_timeout_seconds`: default 120, range 1–300; includes selection,
-  confirmation and passphrase entry. Late dialog answers cannot authorize loading.
+  confirmation and passphrase entry. Confirmation shows the remaining timeout;
+  expiry/cancellation closes the owning picker, approval or passphrase dialog.
+  Expiry is reported explicitly; late dialog answers cannot authorize loading.
 - `access_ttl_seconds`: default 900, range 1–3600; passed to `ssh-add -t`.
   This is key lifetime, not approval wait time. Existing command defaults are unchanged.
 - Herdr receives blocked while waiting and release in finally. No UI means refusal.
@@ -206,8 +240,15 @@ Passphrases stay in the existing masked local UI and never appear in tool result
   enforceable access TTL or cancellation acknowledgement. The tool never falls
   back to local loading in a proxy session. Human `/ssh-key-load` remains unchanged.
 
-Limitations: timed-out custom dialogs may remain visible until dismissed, but
-cannot load a key. Cancellation during ssh-add triggers best-effort removal;
+A wrong passphrase fails rather than being fed repeatedly to `ssh-add`. Only the
+selected key is passed to the add command. Passphrase entry still requires native
+TUI support; this change does not add a remote secret-input transport. The existing
+Pi renderer/theme is preserved; this is a lifecycle fix, not a visual redesign.
+
+Verification: `just test-ssh-key` uses generated keys and isolated agents, never
+the user's live agent or private keys.
+
+Limitations: cancellation during ssh-add triggers best-effort removal;
 OS-level add/removal is not atomic. Reloading a key changes its lifetime in a
 shared agent; cancellation cleanup may remove that identity. Access TTL does not
 terminate established SSH connections. Human commands can still change key lifetime.

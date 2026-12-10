@@ -1,0 +1,187 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ProtectedSnapshot",
+  "type": "object",
+  "required": [
+    "availability",
+    "requests",
+    "version"
+  ],
+  "properties": {
+    "availability": {
+      "$ref": "#/definitions/ProtectedAvailability"
+    },
+    "generation": {
+      "description": "Issued for the live source/controller channel. Reconnect never restores it.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "requests": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ProtectedPresentation"
+      }
+    },
+    "version": {
+      "$ref": "#/definitions/RuntimeVersion"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "ProtectedAvailability": {
+      "type": "string",
+      "enum": [
+        "unsupported",
+        "not_attached",
+        "ready"
+      ]
+    },
+    "ProtectedOption": {
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProtectedPresentation": {
+      "description": "Nonsecret data for the authenticated human UI only, not model context or storage.",
+      "type": "object",
+      "required": [
+        "canAnswer",
+        "expiresAt",
+        "presentationId",
+        "prompt",
+        "requestId"
+      ],
+      "properties": {
+        "canAnswer": {
+          "description": "Computed by the host's current controller adapter; never caller authority.",
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "$ref": "#/definitions/RuntimeRevision"
+        },
+        "presentationId": {
+          "$ref": "#/definitions/RuntimeId"
+        },
+        "prompt": {
+          "$ref": "#/definitions/ProtectedPrompt"
+        },
+        "requestId": {
+          "$ref": "#/definitions/RuntimeId"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProtectedPrompt": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "maxBytes",
+            "message",
+            "timeoutMs",
+            "title"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "secret"
+              ]
+            },
+            "maxBytes": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            },
+            "message": {
+              "type": "string"
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "message",
+            "options",
+            "timeoutMs",
+            "title"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "choice"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ProtectedOption"
+              }
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RuntimeId": {
+      "description": "Opaque source-issued identity. Names, timestamps and visible order are not IDs.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "RuntimeRevision": {
+      "description": "JSON-safe revision, independent from a request revision or generation.",
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 9007199254740991.0,
+      "minimum": 0.0
+    },
+    "RuntimeVersion": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1.0,
+      "minimum": 1.0
+    }
+  }
+}

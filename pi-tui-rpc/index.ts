@@ -18,6 +18,20 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	PRIVATE_CONTROL_CAPABILITY,
+	PRIVATE_CONTROL_EVENT,
+	PRIVATE_UI_CAPABILITY,
+	PRIVATE_UI_EVENT,
+	type PrivateControlCall,
+	type PrivateUiCall,
+	validPrivatePrompt,
+} from "../runtime-interactions/private-ui.js";
+import { subagentPolicyPort } from "../runtime-interactions/subagent-policy.js";
+import { PrivateControls } from "./private-control.js";
+import { PrivateUiBroker, type WaitingPrompt } from "./private-ui.js";
+
+const nonEmpty = <T>(items: T[]): T[] | undefined => (items.length > 0 ? items : undefined);
 
 type SessionActionResult = Promise<{ cancelled: boolean }>;
 
@@ -44,6 +58,7 @@ function toModelSummary(m: unknown): ModelSummary {
 	return {
 		id: str(r.id) ?? "",
 		provider: str(r.provider) ?? "",
+		upstream: modelUpstream(str(r.provider), str(r.id)),
 		name: str(r.name),
 		api: str(r.api),
 		reasoning: typeof r.reasoning === "boolean" ? r.reasoning : undefined,
@@ -51,6 +66,7 @@ function toModelSummary(m: unknown): ModelSummary {
 		maxTokens: num(r.maxTokens),
 	};
 }
+import { type PendingAccessList, collectPendingAccess } from "../runtime-interactions/pending-access.js";
 import {
 	RUNTIME_INTERACTIONS_CAPABILITY,
 	RUNTIME_INTERACTIONS_VERSION,
@@ -65,7 +81,12 @@ import { type Hub, createHub } from "./hub.js";
 import { InteractionAdapter } from "./interaction-adapter.js";
 import { createInteractionContinuity, interactionRuntimeMetadata } from "./interaction-continuity.js";
 import { RUNTIME_INTERACTIONS_SOURCE_CAPABILITY, handleSourceFrame } from "./interaction-source.js";
-import { createLease, takeoverDecision } from "./lease.js";
+import { createLease, shouldReclaimInput, takeoverDecision } from "./lease.js";
+import { modelUpstream } from "./model-upstream.js";
+import { type PendingWakeState, pendingWakeState } from "./pending-wake.js";
+import { piBuiltinCommands } from "./pi-builtin-commands.js";
+import { createPiCommandEngine } from "./pi-command-engine.js";
+import { piCommandHost } from "./pi-command-host.js";
 import {
 	COMMAND_TYPES,
 	type ClientCommand,
@@ -76,6 +97,7 @@ import {
 	wireEventData,
 } from "./protocol.js";
 import { createReloader } from "./reload.js";
+import { announceSessionStart, cancelSessionAnnounceWatch } from "./session-announce.js";
 import { defaultSocketPath } from "./socket-path.js";
 
 const STATUS_KEY = "pi_tui_rpc";
@@ -177,9 +199,17 @@ interface SessionSnapshot {
 	sessionName: string | null;
 	sessionDescription: SessionDescriptionSummary | null;
 	model: ModelSummary | null;
+	/** Current source estimate and its paired (possibly routed) limit, not lifetime totals. */
+	contextUsage?: { tokens: number | null; contextWindow: number };
 	thinkingLevel: string | null;
 	isStreaming: boolean;
 	isCompacting: boolean;
+	/** Pending pi-schedule wake-ups: idle now, resumes by itself. Absent when none or unknown. */
+	pendingWake?: PendingWakeState;
+	/** What waiting tool calls need, as ordered steps. Absent when nothing waits or unknown. */
+	pendingAccess?: PendingAccessList;
+	/** Protected prompts open now (kind, title, expiry; never message or value). Absent when none. */
+	pendingPrompts?: WaitingPrompt[];
 	messageCount: number;
 	lease: LeaseOwner;
 	/** Source-owned interaction runtime continuity; omitted when unavailable. */
@@ -203,6 +233,7 @@ export default function (pi: ExtensionAPI) {
 	let currentCtx: ExtensionContext | null = null;
 	let hub: Hub | null = null;
 	let bashAbort: AbortController | null = null;
+	let stopTerminalInput: (() => void) | undefined;
 
 	const updateTuiStatus = (): boolean => {
 		const ctx = currentCtx;
@@ -232,10 +263,44 @@ export default function (pi: ExtensionAPI) {
 			});
 		},
 		onChange: (owner, reason) => {
+			privateUi.leaseChanged();
 			hub?.broadcast({ type: "lease", owner, reason });
 			updateTuiStatus();
 		},
 	});
+
+	const privateUi = new PrivateUiBroker(
+		(client, frame) => hub?.send(client, frame),
+		(client) => lease.heldBy(client),
+		() => lease.owner() === "remote"
+	);
+	const privateControls = new PrivateControls(
+		(client, frame) => hub?.send(client, frame),
+		(client) => privateUi.ownerFor(client),
+		async (request) => {
+			const context = currentCtx;
+			if (!context || request.signal.aborted) return { status: "unavailable" };
+			const call: PrivateControlCall<ExtensionContext> = { ...request, context };
+			pi.events?.emit?.(PRIVATE_CONTROL_EVENT, call);
+			return await (call.response ?? Promise.resolve({ status: "unavailable" }));
+		}
+	);
+	pi.events?.on?.(PRIVATE_UI_EVENT, (value) => {
+		if (!hub || !value || typeof value !== "object") return;
+		const call = value as PrivateUiCall;
+		if (
+			call.response ||
+			!validPrivatePrompt(call.prompt) ||
+			!(call.signal instanceof AbortSignal) ||
+			typeof call.local !== "function"
+		)
+			return;
+		call.response = privateUi.request(call);
+	});
+
+	pi.on("session_before_switch", () => privateUi.reset());
+	pi.on("session_before_fork", () => privateUi.reset());
+	pi.on("session_tree", () => privateUi.reset());
 
 	const snapshot = (): SessionSnapshot => {
 		const ctx = currentCtx;
@@ -257,6 +322,7 @@ export default function (pi: ExtensionAPI) {
 				...interactionRuntimeMetadata(interactionContinuity),
 			};
 		}
+		const usage = ctx.getContextUsage?.();
 		return {
 			mode: isRpcMode ? "rpc" : "tui",
 			cwd: ctx.cwd,
@@ -267,11 +333,19 @@ export default function (pi: ExtensionAPI) {
 			sessionDescription: readSessionDescription(ctx.sessionManager.getBranch()),
 			// pi RPC shape: the full model object.
 			model: ctx.model ? toModelSummary(ctx.model) : null,
+			contextUsage: usage ? { tokens: usage.tokens, contextWindow: usage.contextWindow } : undefined,
 			thinkingLevel: pi.getThinkingLevel(),
 			isStreaming: !ctx.isIdle(),
 			isCompacting: compacting,
 			messageCount: ctx.sessionManager.getBranch().length,
 			lease: lease.owner(),
+			// Idle but not finished: a pending pi-schedule wake-up resumes this Session.
+			pendingWake: pendingWakeState(ctx.sessionManager.getSessionId()),
+			// Tool calls waiting for access the human has not given yet, from every extension.
+			pendingAccess: collectPendingAccess(pi.events),
+			// Any extension's protected prompt (sudo, SSH, kyz, approvals), so a client can
+			// say "needs you" for this Session without being attached to it.
+			pendingPrompts: nonEmpty(privateUi.waiting()),
 			...interactionRuntimeMetadata(interactionContinuity),
 		};
 	};
@@ -577,9 +651,54 @@ export default function (pi: ExtensionAPI) {
 	// attachment and force fresh admission.
 	const interactionContinuity = createInteractionContinuity();
 
-	// Explicit adapter construction with no engine ports: every interaction family
-	// reports a concrete unavailability. Nothing is advertised as delivered.
-	const interactionAdapter = new InteractionAdapter();
+	// Explicit port construction. Commands are served by the catalog-fenced engine
+	// over Pi's public extension API; every family without a real engine port still
+	// reports a concrete unavailability. Nothing else is advertised as delivered.
+	const interactionAdapter = new InteractionAdapter({
+		ports: {
+			commands: createPiCommandEngine(
+				piCommandHost(
+					pi,
+					() => interactionContinuity.current(),
+					// Built-ins as typed operations on the live context, never as slash text.
+					() => {
+						const live = deps("command-engine");
+						const context = currentCtx;
+						return piBuiltinCommands({
+							setSessionName: (name) => live.setSessionName(name),
+							thinkingLevels: () => live.getAvailableThinkingLevels(),
+							setThinkingLevel: (level) => live.setThinkingLevel(level),
+							modelTargets: () => {
+								const ctx = currentCtx;
+								if (!ctx) return [];
+								const scoped = ((ctx as unknown as { scopedModels?: Array<{ model: unknown }> }).scopedModels ?? [])
+									.map((entry) => toModelSummary(entry.model))
+									.map((model) => `${model.provider}/${model.id}`);
+								const all = ctx.modelRegistry
+									.getAvailable()
+									.map(toModelSummary)
+									.map((model) => `${model.provider}/${model.id}`);
+								return (scoped.length ? scoped : all).slice(0, 64);
+							},
+							setModel: (provider, modelId) => live.setModel(provider, modelId),
+							compact: (instructions) => {
+								if (!context) return false;
+								live.compact(instructions);
+								return true;
+							},
+							reload: () => live.requestReload?.() ?? "unavailable",
+							...(sessionAction(context, "newSession")
+								? { newSession: async () => ({ cancelled: (await live.newSession(undefined)).cancelled }) }
+								: {}),
+						});
+					}
+				)
+			),
+			// Subagent settings (owner 2026-12-07): pi-session-tools owns them and answers
+			// over the bus; unavailable while it is not loaded.
+			...(pi.events ? { policy: subagentPolicyPort(pi.events) } : {}),
+		},
+	});
 
 	const startHub = async (): Promise<void> => {
 		if (hub) {
@@ -596,6 +715,8 @@ export default function (pi: ExtensionAPI) {
 					lease: lease.owner(),
 					commands: COMMAND_TYPES,
 					capabilities: [
+						PRIVATE_UI_CAPABILITY,
+						PRIVATE_CONTROL_CAPABILITY,
 						"connection_leases_v1",
 						"reload_when_idle_v1",
 						RUNTIME_INTERACTIONS_CAPABILITY,
@@ -604,8 +725,13 @@ export default function (pi: ExtensionAPI) {
 					],
 				});
 			},
-			onDisconnect: (clientId) => lease.disconnect(clientId),
+			onDisconnect: (clientId) => {
+				privateUi.disconnect(clientId);
+				lease.disconnect(clientId);
+			},
 			onLine: (clientId, value, reply) => {
+				if (privateControls.handle(clientId, value, reply)) return;
+				if (privateUi.handle(clientId, value, reply)) return;
 				const negotiation = parseNegotiationFrame(value);
 				if (negotiation.ok) {
 					const version = negotiation.value;
@@ -625,6 +751,8 @@ export default function (pi: ExtensionAPI) {
 							return { nativeSessionId: native, runtimeGeneration: epoch };
 						},
 						negotiated: () => hub?.interactionVersion(clientId) === RUNTIME_INTERACTIONS_VERSION,
+						// Effects need this connection's own live input lease, never a claim.
+						controls: () => lease.heldBy(clientId),
 					}).then((frame) => {
 						// Direct replies are gated too: a source result never bypasses negotiation.
 						if (
@@ -678,6 +806,8 @@ export default function (pi: ExtensionAPI) {
 	const stopHub = async (): Promise<void> => {
 		// Clear before closing so no observer sees a stale epoch for a dead attachment.
 		interactionContinuity.clear("session_shutdown");
+		privateUi.reset();
+		privateControls.reset();
 		if (!hub) {
 			return;
 		}
@@ -688,8 +818,19 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event, ctx) => {
 		currentCtx = ctx;
+		stopTerminalInput?.();
+		stopTerminalInput = undefined;
+		if (!isRpcMode && ctx.hasUI)
+			stopTerminalInput = ctx.ui.onTerminalInput?.((data) => {
+				if (lease.owner() === "remote" && shouldReclaimInput(data)) lease.onTuiInput();
+				return undefined;
+			});
+		privateUi.reset();
 		lease.reset("session_reset");
 		await startHub();
+		// Hint the personal Runner that this session exists (new/switch/fork/resume).
+		// Detached and silent: never delays Pi and the 5-minute sweep is the fallback.
+		announceSessionStart(event, ctx, socketPath);
 		hub?.broadcast(eventFrame("session_start", wireEventData("session_start", event)));
 		updateTuiStatus();
 	});
@@ -701,8 +842,11 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (event) => {
+		stopTerminalInput?.();
+		stopTerminalInput = undefined;
 		reloader.shutdown((event as { reason?: string }).reason ?? "quit");
 		hub?.broadcast(eventFrame("session_shutdown", wireEventData("session_shutdown", event)));
+		cancelSessionAnnounceWatch();
 		currentCtx = null;
 		lease.reset("session_shutdown");
 		await stopHub();

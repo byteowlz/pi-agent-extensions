@@ -1,0 +1,40 @@
+{
+  "contract": "oqto/access-management",
+  "files": {
+    "AccessArea.ts": "3a36e3056a871a41d1aa4287b21081ae674ec4602e7d50d226c30d8618de2834",
+    "AccessAvailability.ts": "d9ba509fb75e33f92d5a777087c122ad70e03fcf6e9c085ad669746ee01d3ac4",
+    "AccessCredential.ts": "33f3fca3a8e823fff06bfe4a7e1d71727312781dec3f85c026d7559103e9b126",
+    "AccessKey.ts": "a428de6119bca2619df504de7409ce4f3b169396a42feaccc3c60bae974d6174",
+    "AccessMachine.ts": "e2d27774c4f20d4ddcd1cdb55e6c55df2e7ca3fe7562e7ab38b342e1d2c5e9af",
+    "AccessOutcome.ts": "66268f6479393dafde109432426150936824b20961a0a2468e8a7a338910e2c0",
+    "AccessRequest.ts": "9a2984ede3f1997ae895aa05b19c84945ea04142d876ec30fcf7e347ffbcc0f2",
+    "AccessResult.ts": "8d584b899c3e30702c77ae078bd56b7650d7e0e62234daebcb45afd60e27f05d",
+    "AccessSnapshot.ts": "9fb91533b6e26dbd52af10083b4a024290ec2576741decc890a1309220405b4a",
+    "AccessState.ts": "ba6e1f87cc89858306806da2ea0edc94d7fab826361112292d6879da55b8dc23",
+    "AccessSudoScope.ts": "cd6d6857d853f524bd61c6c3bdc3bcb91cfef3494fad60832e79bf5b49936a22",
+    "LICENSE": "647221b987aeb9a07979d10ff7ca51dea253d3baca226aee75838f7f72b72bf1",
+    "PendingAccess.ts": "90d76c84bbee6c3a8f67539b65578a3a9f868fca9eb855837e0e48b178eb51ec",
+    "PendingAccessList.ts": "5da58e74080eebe0c820796cf1c294e89861238d0ca418e723f504ce40fbc6a3",
+    "PendingAccessStep.ts": "49b4dcacb917bb8ca2e63e601b0e19718699f028e3835356a8d812acc4507034",
+    "PendingAccessStepState.ts": "bf11fcc70bb1f06efd4c1f9343038ab9e94f4ca4b7c1457bf6db735e7b8142fe",
+    "RuntimeId.ts": "22b1fc4a3ed0424015a2b99ad994ffcb330de76edca1e3f9d96f5742277506ba",
+    "RuntimeRevision.ts": "e41a845ded5ec17753a69aaeb4b84245751524480c1ee211f72c46f32b86ffab",
+    "RuntimeVersion.ts": "5b8f14f05c9e38e9849bd710bcdc8624cd670ec916abbefd63ae00f96f43e47a",
+    "fixture-types.ts": "af00fae9efbf3b49876cf7a2b20fc9c3b8a3bd8b20d408b6d3a80e4e137fb8ea",
+    "fixtures.json": "e826a636b930f2015e47b2fd7c22538a1cb2314cfc1b6a465cec737d9c49feb1",
+    "pending.schema.json": "276d0fd2f16f218f75ccebaf7fc9525ffeecef8232ebd23574ca7ab6c0a5db1c",
+    "request.schema.json": "89db2307ca6fad77856059a366b4a86969714feaf2f2b5babf398b56969edb30",
+    "result.schema.json": "72681f1dcab6ff2369d649920c480c6bcce9c83770a383298c48672e00f817e3",
+    "snapshot.schema.json": "6bd9fa43ae58a60ebc74611af8d8902796bb9ca3558ad1415ccfc3b3a6a8084b",
+    "state.schema.json": "9425bc5680424e1968322101a00d710b3e02b81c072c064f56d358c1a85c4beb"
+  },
+  "inputs": {
+    "access_management.rs": "bc3150962e1802255b11bcde6e25c15e26cf67be2f520549b7f02d1c6e1e0248",
+    "export_access_management.rs": "77a28553cd1c3687c1068accf6624d371dedd8cc4e8e9a4723f894af303805cc",
+    "fixtures.json": "e826a636b930f2015e47b2fd7c22538a1cb2314cfc1b6a465cec737d9c49feb1",
+    "protected_prompts.rs": "dd1deecbe3e10cbe8498652476cf49dce6928dbd2e4972610de7befde95bf264",
+    "runtime_interactions.rs": "e60b3fef5b299da4724d3fb1a87da615b2e57c5af22a81e89449cc9acc78cb91"
+  },
+  "semantics": "Source-owned metadata and exact intents only. No credential values, grant issuer, retry or outbox. Admission, current controller/source and domain consent remain mandatory.",
+  "version": 1
+}

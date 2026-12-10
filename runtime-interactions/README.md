@@ -28,6 +28,37 @@ Contents: `mod.ts` (entry), `interaction-port.ts`, `interaction-runtime.ts`,
 canonical DTOs/schemas at `protocol/runtime-interactions/v1` (pinned by
 `protocol/runtime-interactions/SOURCE.json`).
 
+## Source-owned access management
+
+`@byteowlz/runtime-interactions/access-management` imports the immutable Core
+access DTO/schema/corpus pin, validates bounded metadata and matches exact
+selected receipt effects. Its Pi adapter fixes `access/request`; callers cannot
+supply credential values, paths, a generic command or an allow flag. SSH/sudo
+performers own inventory and mutations; private-controller custody is not approval.
+Run `just check-access-management` for schema pin, domain and isolated agent proof.
+
+## Protected human presentation
+
+`@byteowlz/runtime-interactions/protected-prompts` provides canonical generated
+Core secret/choice/cancel types, strict semantic validators and the portable
+`ProtectedPromptFlow`/`ProtectedPresenter` port. Its dependency-free browser build
+needs no Pi API, socket, filesystem or extension loader. Types/schema/shared corpus
+are generated from `oqto-protocol/src/protected_prompts.rs` into
+`protocol/protected-prompts/v1`; never edit generated copies.
+
+The producer retains domain authority (SSH, sudo, KYZ or oqt's own guard). The host
+admits its real actor/controller; UI metadata/choice IDs never confer a grant.
+The workflow pins one opaque live owner across steps, closes on source loss and
+bounded wall/monotonic expiry, masks presenter exceptions and never retries an
+uncertain reply. Generated schema is shape only; use the semantic validators too.
+
+`private-ui.ts` and `private-ui-flow.ts` are now explicitly Pi TUI/RPC adapters,
+not the neutral contract. Their native wire remains separate from generic
+`permission_decide`, chat and Selection. The existing runtime-interactions/v1
+bundle is unchanged. See the [Pi TUI/RPC adapter](../pi-tui-rpc/README.md).
+Synthetic port/codec tests and browser compilation do not establish app delivery,
+managed transport or actual oqt guard/terminal qualification.
+
 ## Producer obligations
 
 Return canonical DTOs only; no invented IDs/generations/cursors/receipts.

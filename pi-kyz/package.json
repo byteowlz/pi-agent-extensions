@@ -1,0 +1,8 @@
+{
+  "name": "pi-kyz",
+  "version": "5.2.2",
+  "private": true,
+  "type": "module",
+  "description": "Encrypted save-once credentials and explicitly approved session release through shared TUI/RPC UI",
+  "pi": { "extensions": ["./index.ts"] }
+}

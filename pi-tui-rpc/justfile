@@ -1,0 +1,7 @@
+default:
+    @just --list
+
+check:
+    bun ../node_modules/@biomejs/biome/bin/biome check index.ts protocol.ts lease.ts lease-input.test.ts private-ui.ts private-owners.ts private-ui.test.ts private-ui.socket.test.ts private-control.ts private-control.test.ts
+    bun ../node_modules/@rslint/tsgo/bin/tsgo.cjs --config tsconfig.json
+    bun test .

@@ -11,3 +11,4 @@ export * from "./interaction-runtime.js";
 export * from "./interaction-terminal.js";
 export * from "./interaction-coverage.js";
 export * from "./wire.js";
+export * from "./private-ui.js";

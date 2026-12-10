@@ -10,7 +10,11 @@ scripts/*
 !scripts/verify-runtime-interactions.ts
 !scripts/sync-durable-workflow-runtime.mjs
 !scripts/sync-history-worker.mjs
+!scripts/check-history-search-release.sh
+!scripts/history-search-release-fixture.mjs
 !scripts/list-tools.mjs
+!scripts/lint-pi-admission.mjs
+!scripts/lint-pi-admission.test.mjs
 !scripts/probe-pi-startup.py
 !scripts/pi-1-imports.test.ts
 !scripts/review-regressions.test.ts
@@ -85,6 +89,8 @@ web_modules/
 .node_repl_history
 # Output of 'npm pack'
 *.tgz
+# Reviewed frozen-install tarball; see the adjacent PROVENANCE.json.
+!vendor/oqto-openui/byteowlz-oqto-openui-0.2.1.tgz
 # Yarn Integrity file
 .yarn-integrity
 # dotenv environment variable files

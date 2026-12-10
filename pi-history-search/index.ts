@@ -68,6 +68,12 @@ const HistorySearchParams = Type.Object({
 		Type.Integer({ minimum: 1000, maximum: 60000, description: "Total serialized response budget. Default 3000." })
 	),
 	verbose: Type.Optional(Type.Boolean({ description: "Include branch metadata, still within maxTotalChars." })),
+	decide: Type.Optional(
+		Type.Boolean({
+			description:
+				"Rerank candidate sessions with the configured decision model (TypeSafe System One: hosted Jev or a local dcsnmkr engine) and return a calibrated match probability per session. Use for memory-style queries ('the session where I ...'). Falls back to lexical order with a warning when the model is unavailable.",
+		})
+	),
 });
 
 const HistoryBranchesParams = Type.Object({
@@ -247,6 +253,7 @@ export async function runSearchReport(
 	signal?: AbortSignal,
 	worker = new HistoryWorker()
 ): Promise<RecallReport> {
+	worker.setCaller({ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId?.() ?? null });
 	return worker.call(
 		"searchReport",
 		[{ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId?.() ?? null }, config, params],
@@ -262,6 +269,10 @@ export async function runSearch(ctx: ExtensionContext, config: HistorySearchConf
 
 export default function historySearch(pi: ExtensionAPI): void {
 	const worker = new HistoryWorker();
+	function configFor(ctx: ExtensionContext): HistorySearchConfig {
+		worker.setCaller({ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId?.() ?? null });
+		return loadConfig(ctx.cwd);
+	}
 	let indexing = false;
 	let startupTimer: ReturnType<typeof setTimeout> | undefined;
 	const cancelStartup = () => {
@@ -290,6 +301,7 @@ export default function historySearch(pi: ExtensionAPI): void {
 		if (ctx.mode !== "rpc" && ctx.mode !== "tui") return;
 		// Capture plain data now; a deferred callback must never retain ctx.
 		const cwd = ctx.cwd;
+		worker.setCaller({ cwd, sessionId: ctx.sessionManager.getSessionId?.() ?? null });
 		startupTimer = setTimeout(() => {
 			startupTimer = undefined;
 			void ensureCurrentIndex(cwd).catch(() => {
@@ -314,7 +326,7 @@ export default function historySearch(pi: ExtensionAPI): void {
 			ctx.ui.notify("History overlay needs an interactive TUI; use HistorySearch/HistoryRead here", "warning");
 			return;
 		}
-		const config = loadConfig(ctx.cwd);
+		const config = configFor(ctx);
 		if (!config.enabled) {
 			ctx.ui.notify("pi-history-search is disabled", "warning");
 			return;
@@ -351,18 +363,20 @@ export default function historySearch(pi: ExtensionAPI): void {
 		description:
 			"Search saved session history, including pre-compaction messages, to recall decisions, solutions and previous attempts. " +
 			"Returns one anchored snippet per session; expand using HistoryRead. Defaults to the current project. " +
+			"Set decide:true for a memory-style description ('the session where I did X') to rerank sessions by decision-model match probability. " +
 			"Incomplete results are not proof of absence.",
 		promptSnippet: "HistorySearch — recall saved history, including pre-compaction details and related branches.",
 		promptGuidelines: [
 			"After compaction, use HistorySearch with scope='current-branch' to recover details missing from the summary before re-deriving them.",
 			"Use HistorySearch with scope='current-tree' for related branches. It excludes the active session by default; also search scope='current-branch' when both are relevant.",
 			"Expand HistorySearch evidence with HistoryRead{sessionId, around: msgIndex, matchPosition}, preserving both anchors to reach details deep inside long messages.",
+			"When the user remembers a session rather than a term ('the session where we ...'), pass decide:true so a decision model scores whole sessions instead of matching words.",
 		],
 		parameters: HistorySearchParams,
 		outputSchema: historyOutputSchemas.search,
 
 		async execute(_id, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
-			const config = loadConfig(ctx.cwd);
+			const config = configFor(ctx);
 			if (!config.enabled) return disabled("search");
 			try {
 				_signal?.throwIfAborted();
@@ -399,7 +413,7 @@ export default function historySearch(pi: ExtensionAPI): void {
 		parameters: HistoryBranchesParams,
 		outputSchema: historyOutputSchemas.branches,
 		async execute(_id, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
-			const config = loadConfig(ctx.cwd);
+			const config = configFor(ctx);
 			if (!config.enabled) return disabled("branches");
 			const base = resolveSessionsBase(config);
 			const dir = projectDir(base, ctx.cwd);
@@ -451,7 +465,7 @@ export default function historySearch(pi: ExtensionAPI): void {
 		outputSchema: historyOutputSchemas.read,
 
 		async execute(_id, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
-			const config = loadConfig(ctx.cwd);
+			const config = configFor(ctx);
 			if (!config.enabled) return disabled("read");
 			try {
 				const id = params.branchId ?? params.sessionId;
@@ -526,7 +540,7 @@ export default function historySearch(pi: ExtensionAPI): void {
 		outputSchema: historyOutputSchemas.grep,
 
 		async execute(_id, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
-			const config = loadConfig(ctx.cwd);
+			const config = configFor(ctx);
 			if (!config.enabled) return disabled("grep");
 			const id = params.branchId ?? params.sessionId;
 			if (!id) {
@@ -594,7 +608,7 @@ export default function historySearch(pi: ExtensionAPI): void {
 	pi.registerCommand("history", {
 		description: "Search session history, manage index, or inspect branches: /history [stats|reindex|branches|<query>]",
 		handler: async (args, ctx) => {
-			const config = loadConfig(ctx.cwd);
+			const config = configFor(ctx);
 			const base = resolveSessionsBase(config);
 			const dir = projectDir(base, ctx.cwd);
 			const arg = args?.trim() ?? "";

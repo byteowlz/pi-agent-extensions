@@ -11,6 +11,7 @@ import {
 	updateProjectIndex,
 } from "./indexer.js";
 import { searchReport } from "./operations.js";
+import { type VisibilityCaller, withHistoryCaller } from "./visibility-context.js";
 
 const handlers = {
 	searchReport,
@@ -35,10 +36,12 @@ async function main() {
 		input += chunk.toString();
 		if (Buffer.byteLength(input) > MAX_REQUEST_BYTES) throw new Error("History request exceeds worker IPC limit");
 	}
-	const request = JSON.parse(input) as { method: keyof WorkerMethods; args: unknown[] };
+	const request = JSON.parse(input) as { method: keyof WorkerMethods; args: unknown[]; caller?: VisibilityCaller };
 	if (!Object.hasOwn(handlers, request.method) || !Array.isArray(request.args)) throw new Error("Invalid history operation");
 	const handler = handlers[request.method] as (...args: unknown[]) => unknown;
-	const value = await handler(...request.args);
+	const value = await withHistoryCaller(request.caller ?? { cwd: process.cwd(), sessionId: null }, () =>
+		handler(...request.args)
+	);
 	const response = JSON.stringify({ ok: true, value });
 	if (Buffer.byteLength(response) > MAX_RESPONSE_BYTES)
 		throw new Error("History result exceeds worker IPC limit; narrow the request");

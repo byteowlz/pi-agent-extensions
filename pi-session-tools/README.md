@@ -42,6 +42,15 @@ naming is supplied by the collection's `pi-auto-rename` module; include that
 directory when deploying. `pi-auto-rename`'s own `readableIdSuffix` setting does
 not govern subagent names, and `syncTabTitle` is off unless you enable it.
 
+Every confirmed `pi` launch also records an explicit delegation edge: the child
+Session id the launcher generated, the authoring Session id and herdr's start
+confirmation. It is additive in `~/.pi/agent/subagent-state/<parent>.json` and
+projected as a bounded, owner-only sidecar next to the exact parent Session file
+(`<session-file>.relations.json`) so a reader confined to a native session root
+needs no other path. Cancelled, failed, ambiguous and non-Pi launches claim
+nothing; older rows keep no edge and are never reconstructed from names, cwd or
+time. See `docs/session-delegation-contract.md`.
+
 Subagent tabs target the live calling pane's workspace explicitly, never the
 workspace currently focused by the user. Missing or changed calling-workspace
 identity fails closed. No worktree is needed. This is workspace membership, not
@@ -127,6 +136,142 @@ Loadouts resolve to a set of allowed model ids + spawn kinds, which gates
 > extension when eavs is absent.
 
 ## Commands
+
+### Main-work handoff
+
+- `/handoff` — the current agent writes a focused brief, then starts a **fresh
+  session in this tab and cwd**. The old session remains saved for resume.
+- `/handoff <dirname>` — write the brief, then start a **fresh selected CLI
+  (Pi by default) in a new Herdr tab** in that directory. The old tab stays open but stops working on the task.
+- `/handoff --agent agy` — hand off to AGY in a **new Herdr tab in this cwd**.
+  `--agent claude`, `--agent codex` and other kinds supported by the installed
+  Herdr work the same way. A non-Pi CLI cannot replace Pi inside its process.
+- `/handoff --continue <dirname> -- <instructions>` — brief a separate workstream
+  in a **fresh Herdr tab**, and keep the main work in the source session. If no
+  directory is given, the new tab uses the current cwd; it never replaces this tab.
+- `/handoff cancel` — cancel a pending request; cannot undo an already-dispatched
+  launch.
+
+Absolute paths, `~/...`, explicit relative paths and existing sibling directory
+names work. Quote paths with spaces when adding options/instructions (old whole-path
+commands still work). Ambiguous names are rejected; no new directories, worktrees
+or checkouts are created.
+
+```text
+/handoff --agent agy -- Continue the main work here.
+/handoff --agent agy --yolo -- Continue without native permission prompts.
+/handoff repo --agent codex --yolo --model native-model-id -- Finish the tests.
+/handoff repo --agent codex --model native-model-id -- Focus on tests.
+/handoff repo --agent claude -- Review the current changes.
+/handoff --continue ../docs-repo -- Review the installation guide for stale examples.
+/handoff repo --model provider/model -- Focus on tests; do not deploy.
+/handoff "repo with spaces" Focus on the CLI first.
+/handoff --model provider/model -- Continue here with the selected model.
+/handoff -- Preserve this extra instruction in the same-tab handoff.
+```
+
+Options must precede prompt prose; `--` makes everything after it literal prompt
+text, including quotes, newlines and option-looking words. Extra instructions
+are capped at 8 KiB UTF-8, included in composition, and appended verbatim to the
+saved brief and successor prompt even if the composing model omits them. The
+combined brief stays within the existing 32 KiB limit.
+
+**For Pi**, `--model` accepts an exact registry `provider/model` ID, including model IDs with
+slashes. It selects the successor, not the composing agent, and is pinned to the
+human request rather than delegated to the model. No override retains the current
+model. Unknown models fail rather than choosing a substitute. Current-tab mode
+selects through the fresh extension instance before kickoff, without changing the
+old session or global model defaults. Registry eligibility does not guarantee backend
+availability or credentials. Its internal start requires a live fresh
+session and is not replayable from saved metadata after resume/reload.
+
+**For other CLIs**, omit `--model` to use their own configuration. AGY, Claude
+and Codex accept an explicit native model ID/alias via `--model`; it is not looked
+up or translated through Pi. Other kinds currently reject explicit model overrides
+rather than silently dropping them. Receipt model `native-default` means the
+CLI controls selection, **not** that Pi observed which model it chose.
+
+`--yolo` is an explicit opt-in for **this successor process only**. It bypasses
+native approval checks; Codex also disables its own command sandbox:
+
+| Target | Native launch flag |
+|--------|--------------------|
+| AGY, Claude | `--dangerously-skip-permissions` |
+| Codex | `--dangerously-bypass-approvals-and-sandbox` |
+| Pi and other targets | Rejected until a corresponding mode is verified |
+
+Omitting `--yolo` adds no bypass flag and leaves the CLI configuration unchanged.
+Only the command option can enable it, not briefing text, prose after `--`, or
+model-supplied tool parameters. Duplicates and `--yolo=...` forms are rejected. The explicit
+mode appears in composition and the structured handoff receipt; cancellation,
+replay protection, task scope and spawn limits still apply. No global config,
+parent SSH/sudo grant or unrelated approval policy is changed. Old/unsupported
+native flags fail normally; no weaker mode or retry is substituted.
+
+This does **not** establish or weaken outer sandbox containment. Herdr-daemon
+children do not automatically inherit the caller sandbox. Runner-owned Oqto
+sessions remain blocked until an authorized, sandbox-bound Runner launch adapter
+exists; `--yolo` never enables a host-Herdr fallback. Use native bypass modes only
+within an appropriately controlled environment.
+
+Mapping evidence: installed `agy --help` / `claude --help`; official Codex CLI
+reference (YOLO bypasses approvals and sandboxing, unlike `--full-auto`):
+https://developers.openai.com/codex/cli/reference/
+
+Kinds are pinned to the human command and checked against bounded read-only
+`herdr agent start --help` discovery before composition and dispatch. Unknown
+kinds, malformed discovery and unsupported model options fail closed without a
+substitute or arbitrary executable fallback. An `fx` kind works only if the installed
+Herdr supports it; this extension does not install/add a Herdr adapter. Backend
+startup/authentication may still fail after discovery. Other CLIs load their own
+instructions, credentials and permission/sandbox settings: no Pi API keys, tool
+policies, session IDs or native Pi delegation edges are copied or invented.
+
+The current model composes the handoff from its context: goal, decisions,
+constraints, source/uncommitted state, checks and next steps. Its `handoff` tool
+accepts only the command's one-use `requestId` and a nonempty Markdown `briefing`
+(up to 32 KiB UTF-8). The brief is saved outside repositories at
+`~/.pi/agent/handoffs/<requestId>/handoff.md` (0700 directory, 0600 file), and is
+also the successor's initial prompt. **Neither mode copies/forks the conversation
+or transfers unrelated connections, cached sudo approvals or new authority.**
+New-tab SSH access can share the current agent socket as described below. The destination's normal
+context and instructions load as usual.
+
+Current-tab replacement runs after the composing agent settles, through a fenced
+internal `/handoff-apply` command and Pi's `newSession` API. It works without a
+terminal supervisor. The explicit `/handoff` command is approval for its exact,
+request-bound successor; there is **no second spawn-confirmation prompt**, even in
+confirm/timeout mode. It does not change the allow mode for ordinary subagents.
+New-tab handoff uses the **command-pinned CLI** and Pi model or native CLI selection,
+without applying delegation-only kind/model/loadout allowlists or substituting a
+different target. Pi without a current model or explicit override fails instead of
+guessing; other CLIs do not require a selected Pi model. Ordinary subagents retain
+their kind/model gates.
+New-tab launches respect the existing spawn switch, allowance check and exact
+start validation. They are labelled `[handoff]`, not given the side-task notice.
+With `--continue`, the source doesn't track or supervise the new session: it
+isn't listed as a subagent, doesn't occupy a subagent slot, and sends no automatic
+results or completion notices back. The flag must be in the command, not in the
+briefing or the instructions after `--`. Plain `/handoff` keeps its existing
+transfer and tracking behavior.
+New-tab mode is currently Herdr-only; tmux and Runner-owned sessions fail closed
+rather than falling back to unsupervised execution.
+
+The tool returns structured `ok`, `mode`, `kind`, `yolo`, `sourceContinues`, `status`, `requestId`, `cwd`,
+`handoffFile`, and (for new tabs) the existing structured spawn receipt in
+`launch`; failures include `error.code`/`message`. `queued` is preparation, **not**
+a completed current-tab switch. An uncertain launch or failed prompt submission
+is never reported as completed or retried automatically. Briefs are retained for
+recovery; inspect the receipt and use the existing child before requesting another
+handoff. Reload/session replacement invalidates unused requests.
+
+Verification: `just test-handoff` exercises both modes, structured results,
+permissions, cancellation, replay, target replacement, failed/uncertain launch and
+prompt receipts with synthetic files and a fake Herdr CLI. Isolated native Pi RPC
+fixtures additionally verify model selection after replacement with no inference,
+real user history or live tabs. Cross-CLI argv/receipts use fake Herdr, not live
+AGY/Claude/Codex processes. Actual live-session/UI operation remains a separate
+deployment check.
 
 `/captain` — per-project intake ownership + scheduled actions (see [Project captain](#project-captain)):
 `/captain` · `claim [label]` · `release` · `who` · `route <text>` · `schedule <interval> "<prompt>"` · `actions` · `pause` · `resume` · `run` · `unschedule` · `export`
@@ -244,13 +389,57 @@ The **effective allowlist** a session uses for spawning is resolved as:
 2. **session** — the session's own allowlist (set by the picker / `add` / `remove` / `clear` / `load`).
 3. **global** — the default `allowedModels` in the global config file.
 
+### SSH-agent inheritance
+
+Ordinary subagent and new-tab handoff launches borrow the spawning Pi's current `SSH_AUTH_SOCK`
+through Herdr's tab environment, not the daemon's potentially unrelated agent.
+No private key, passphrase/cache or parent agent PID is copied. Proxy markers and
+the trusted proxy grant-command path are preserved; broker restrictions still
+apply. No parent socket means no inherited daemon agent, and a stale socket is
+not replaced with an unrestricted fallback.
+
+The child can use existing SSH/Git access directly. It shares the agent's current
+identities and remaining lifetimes: spawning never reloads keys or renews TTL.
+Parent revocation/expiry applies to the child; a parent-owned agent ends with its
+owner. This is a shared socket, not an independent key lease or sign-only proxy.
+Parent socket changes after launch are not pushed into existing children.
+Same-tab handoff does not create a new process, but **pi-ssh-key currently stops
+its own agent on session replacement**: an externally owned inherited agent can
+survive, while extension-owned SSH access can be lost. This update does not change
+that lifecycle or turn a shared socket into an independent successor lease.
+Side-session connection semantics remain unchanged.
+
+Verification: `just test-ssh-inheritance` uses generated encrypted keys, isolated
+agents and fake Herdr transport, including real signing, original TTL and revoke.
+Herdr must support `tab create --env`; shell startup must preserve that environment.
+No real key or live-tab test is performed by this recipe.
+
 ### Completion notification
 
-When a subagent this session spawned finishes (`done`), a user message is
-**steered** into **this** session automatically (`deliverAs: "steer"`), so the
-sending agent is told immediately and can act on the result within the running
-turn instead of finding it queued behind its current work. This keeps working
-across a session resume/reload.
+A pending `pi-schedule` wake means **waiting**, not finished, even if Herdr
+reports the idle turn as `done`. Waiting children remain monitored and occupy
+allowance; no completion message or terminal history entry is emitted. Overdue
+wakes remain pending until consumed. Removing a wake alone is not completion:
+the observer waits for resumed work or the child's own settled lifecycle snapshot.
+
+Native children publish optional version-1 `work` metadata (session, instance,
+PID and phase) in their existing `subagent-state/<sessionId>.json`. The observer
+uses only its exact launch receipt to select node-local metadata; no transcript,
+name/cwd inference, remote calls or permission transfer is involved. Missing or
+corrupt metadata is handled conservatively. Legacy children without the producer
+must be observed running again after a known sleep; a very short missed run can
+leave them waiting rather than falsely report completion. Existing terminal ledger
+entries are not retroactively rewritten. Non-Pi/receipt-less children retain the
+existing supervisor behavior. Copy the whole extension directory when updating,
+including `continuation.ts`; no scheduler extension import is required.
+
+When a tracked subagent finishes, Pi shows a non-blocking notice labelled
+`Subagent · <label> (<name>)`. It never inserts text into the composer, queues a
+prompt, steers the current turn, or adds the result to model context. Missed the
+notice? Use `/subagent history` for the completion record. To read the output
+while the child is still available, run
+`herdr agent read <name> --source recent-unwrapped --format text`. Output is
+not copied into the parent session automatically.
 
 ### Durable history + push close events
 
@@ -258,7 +447,7 @@ across a session resume/reload.
 and vanishes from the fleet view. To never lose the fact that an agent ran and
 how it ended, this extension records a terminal **outcome** for every subagent:
 
-- **`done`** — observed finishing normally (via polling `agent_status`).
+- **`done`** — observed finishing normally (supervisor status plus applicable continuation/lifecycle checks).
 - **`closed`** — the tab was closed (via `/subagent close`, or the user closed the
   tab directly in herdr).
 - **`error` / `unknown`** — reserved for future signals.

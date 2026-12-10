@@ -1,7 +1,8 @@
 # pi-sudo
 
 First-class `sudo` support for pi. Gives the agent one local/remote sudo tool
-that prompt for passwords through pi's own masked TUI, cache them in-process per
+that prompts through the shared protected port (Pi's masked TUI or a qualified
+TUI RPC client), caches passwords in-process per
 machine for the timestamp window, and block naked `sudo` in the bash tool so the
 agent can never hang on an unanswerable password prompt or lock the account via
 `pam_faillock`.
@@ -14,6 +15,23 @@ pi install npm:@byteowlz/pi-sudo
 
 Or for local development, drop the directory at
 `~/.pi/agent/extensions/pi-sudo/` — pi auto-discovers it on startup.
+
+Protected-entry source 3.1 requires the qualified sibling `runtime-interactions`
+support package; the repository installer copies it. Do not copy `index.ts` alone
+or mistake this source change for an npm publication/live reload. The port is
+host-neutral; SSH/sudo/KYZ each retain their own authority. Secrets never go into
+tool parameters, chat/history, ordinary Selection or public receipts. A changed
+controller cannot continue a partly answered authorization; uncertain replies are
+never retried. Existing independently approved sudo cache policy remains.
+
+## Native cache management
+
+The canonical private-control `access/request` adapter projects value-free cache
+scope metadata, confirms exact TTL/turn-policy changes through the protected port,
+and forgets only explicitly selected current scopes. It uses the same policy
+setter as `/sudo-ttl`; it neither runs a root command nor returns passwords.
+Controller/source changes and stale revisions cannot extend cache policy. Run
+`just check-access-management`; native-menu and live PAM qualification are separate.
 
 ## Why
 
@@ -165,3 +183,58 @@ Suggested manifest item (repeat for `sudo-warn`/`sudo-crit`):
 ```json
 { "id": "sudo", "statusKey": "sudo", "label": "\uF132", "color": "success", "colorValue": true, "order": 130 }
 ```
+
+## Granting sudo ahead of time
+
+The agent does not have to ask first. From an Oq client's Sudo panel the Session
+controller sends `sudo_grant` (a lifetime and a turn budget, nothing else) on the
+access-management lane. pi-sudo then:
+
+1. asks that controller, and only that controller, for the password in protected
+   entry (no terminal fallback, 90 s);
+2. checks it once with `sudo -k -S true`, so a live OS sudo timestamp cannot make a
+   wrong password pass;
+3. on success applies the requested lifetime and turn budget as the Session's cache
+   policy and caches the password for this machine.
+
+While the scope is cached, `sudo_exec` on this machine runs without asking. A
+refused password is reported as `denied`, counts as one attempt and caches nothing.
+In the terminal, `/sudo-test` asks for the password and caches it under the
+current policy after a successful `sudo true`.
+
+Remote hosts are still granted when the agent first asks for them.
+
+## Remote hosts and SSH keys
+
+`sudo_exec` with `host` needs two things in order: an SSH connection that works
+without interaction, then the remote sudo password. pi-sudo has no terminal, so
+it starts ssh with `BatchMode=yes` and reaches the host once before asking anyone
+for a password. If the key for that host is not unlocked in the Session's agent
+the tool returns `ssh_auth` straight away and names the fix (`request_ssh_access`,
+or Machines, SSH keys in an Oq client); no sudo password is requested or sent.
+An untrusted host key and an unreachable host are reported the same way.
+
+## When nobody answers the prompt
+
+A password prompt lives at most 120 s and is shown only where the Session's
+controller can see it. If it expires, or no presenter can show it, `sudo_exec`
+reports that nobody was asked or answered, not that the user declined, and
+mentions the grant above.
+
+## Waiting for the human
+
+`sudo_exec` no longer fails just because a 120 s prompt went unseen. It waits, up
+to `accessWaitMs` (default 10 minutes, at most one hour; 0 restores the single
+prompt), and continues by itself:
+
+- remote: while the host's SSH key is locked it tries the host again every few
+  seconds; unlocking the key (Machines, SSH keys in an Oq client, or
+  `/ssh-key-load`) lets it go on to the sudo password;
+- a password prompt nobody answered, or that could not be shown, is offered again
+  until someone is there, or until the scope has been granted.
+
+A human Cancel, an abort and any other ssh failure end it at once. While it waits
+it publishes what it needs as ordered steps (`PendingAccessList` in
+`runtime-interactions/pending-access.ts`), which the bridge reports in
+`get_state.pendingAccess`. That is metadata only: no command line, value or
+approval travels with it.

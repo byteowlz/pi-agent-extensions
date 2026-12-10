@@ -1,5 +1,5 @@
 {
-  "continuePrompt": "I edited your previous message. Continue from there.",
+  "continuePrompt": "Continue.",
   "defaultAction": "continue",
   "hideContinuePrompt": true
 }

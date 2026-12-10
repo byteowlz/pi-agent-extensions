@@ -32,6 +32,9 @@ export type { RuntimePermissionReceiptKind } from './RuntimePermissionReceiptKin
 export type { RuntimePermissionSnapshot } from './RuntimePermissionSnapshot';
 export type { RuntimePermissionSource } from './RuntimePermissionSource';
 export type { RuntimePolicyChange } from './RuntimePolicyChange';
+export type { RuntimePolicyLoadout } from './RuntimePolicyLoadout';
+export type { RuntimePolicyScope } from './RuntimePolicyScope';
+export type { RuntimePolicyValues } from './RuntimePolicyValues';
 export type { RuntimeQueueAction } from './RuntimeQueueAction';
 export type { RuntimeQueueActionKind } from './RuntimeQueueActionKind';
 export type { RuntimeQueueCompleteness } from './RuntimeQueueCompleteness';
@@ -48,5 +51,7 @@ export type { RuntimeSourceRequest } from './RuntimeSourceRequest';
 export type { RuntimeSourceResponse } from './RuntimeSourceResponse';
 export type { RuntimeSourceStatusCode } from './RuntimeSourceStatusCode';
 export type { RuntimeSpawnSubject } from './RuntimeSpawnSubject';
+export type { RuntimeSubagent } from './RuntimeSubagent';
+export type { RuntimeSubagentState } from './RuntimeSubagentState';
 export type { RuntimeUnavailableReason } from './RuntimeUnavailableReason';
 export type { RuntimeVersion } from './RuntimeVersion';

@@ -20,6 +20,7 @@ function msg(role: string, text: string): string {
 }
 
 const fixture = [
+	JSON.stringify({ type: "session", id: SESSION_ID, cwd: TMP }),
 	msg("user", "How do I call getConnectionTimeout in the client?"),
 	msg("assistant", "Use client.getConnectionTimeout() to read the configured value."),
 	msg("toolResult", "Error: getConnectionTimeout returned undefined at client.ts:42"),

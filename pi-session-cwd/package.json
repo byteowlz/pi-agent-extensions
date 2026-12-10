@@ -1,6 +1,6 @@
 {
   "name": "@byteowlz/pi-session-cwd",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Move a session to another working directory (its session file included), with fuzzy project switching (/cwd, /move)",
   "type": "module",
   "keywords": [
